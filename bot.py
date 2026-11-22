@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import re
 import shutil
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from zoneinfo import ZoneInfo
@@ -334,6 +335,9 @@ async def init_db():
         )""",
         """CREATE TABLE IF NOT EXISTS promo_pending (
             user_id INTEGER PRIMARY KEY, code TEXT NOT NULL, percent INTEGER NOT NULL, ts TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS link_prefs (
+            user_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1
         )""",
         """CREATE TABLE IF NOT EXISTS save_prefs (
             user_id INTEGER PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'dot'
@@ -1432,7 +1436,9 @@ async def cmd_help(message: Message):
         "─────────────\n"
         "<b>Команды в бизнес-чатах:</b>\n"
         "<code>.ai вопрос</code> — запрос к ИИ\n"
-        "<code>.save</code> (ответом на ссылку) — загрузка видео\n"
+        "<code>.save</code> (ответом на ссылку) — выбор: видео или звук\n"
+        "<code>.circle</code> (ответом на видео) — сделать кружок\n"
+        "<i>Автопредложение скачать по ссылке включается в настройках</i>\n"
         "<code>.anim текст</code> — анимация текста\n"
         "<code>.qr текст</code> — QR-код\n"
         "<code>.stt</code> (ответом на голосовое) — расшифровка в ЛС (💎 Premium)\n"
@@ -1478,6 +1484,7 @@ async def cmd_admin(message: Message):
 async def render_settings(msg_or_call, user_id, edit=False):
     s = await get_settings(user_id)
     save_mode = await get_save_mode(user_id)
+    link_on = await get_link_offer(user_id)
     text = "<tg-emoji emoji-id='5445223416917422632'>⚙️</tg-emoji> <b>Настройки BobMod</b>\n─────────────\nВыберите раздел для настройки:"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"💬 Первый ответ: {'✅' if s['answer_first_enabled'] else '❌'}",
@@ -1492,6 +1499,8 @@ async def render_settings(msg_or_call, user_id, edit=False):
                               callback_data="toggle:forward_to_owner_enabled")],
         [InlineKeyboardButton(text=f"💾 Сохранение медиа: {SAVE_MODE_LABELS[save_mode]}",
                               callback_data="savemode:cycle")],
+        [InlineKeyboardButton(text=f"🔗 Загрузка по ссылкам: {'✅' if link_on else '❌'}",
+                              callback_data="linkdl:toggle")],
         [InlineKeyboardButton(text=f"🌍 Часовой пояс: {s['timezone']}", callback_data="tz:open")],
         [InlineKeyboardButton(text=f"🕐 Время в имени: {'✅' if s['time_in_nick_enabled'] else '❌'}",
                               callback_data="toggle:time_in_nick_enabled")],
@@ -1960,7 +1969,7 @@ async def cb_help(call: CallbackQuery):
     text = (
         "<b><tg-emoji emoji-id='5445094086862205639'>📖</tg-emoji> Возможности бота</b>\n─────────────\n"
         "<b>В бизнес-чатах:</b>\n"
-        "<code>.ai</code> · <code>.save</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
+        "<code>.ai</code> · <code>.save</code> · <code>.circle</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
         "<code>.whois</code> · <code>.typing</code> · <code>.mute</code>\n"
         "<code>.nomute</code> · <code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>\n\n"
         "<b><tg-emoji emoji-id='5445223416917422632'>💎</tg-emoji> Premium:</b>\n"
@@ -2001,6 +2010,8 @@ async def cb_toggle(call: CallbackQuery):
         await call.answer("Неизвестный параметр", show_alert=True)
         return
     await set_setting(call.from_user.id, key, 0 if s[key] else 1)
+    if key == "time_in_nick_enabled" and s[key]:
+        await restore_business_name(call.from_user.id)
     await render_settings(call.message, call.from_user.id, edit=True)
     await call.answer("Сохранено")
 
@@ -4210,6 +4221,56 @@ async def publish_weekly_top(manual=False):
         return False
 
 
+CLOCK_SUFFIX_RE = re.compile(r"\s*\[\d{1,2}:\d{2}\]\s*$")
+last_set_names = {}   # connection_id -> последнее выставленное имя (чтобы не дёргать API зря)
+
+
+async def fetch_real_name(connection_id):
+    """Настоящее имя владельца бизнес-аккаунта (без нашей метки времени)."""
+    conn = await bot_ref.get_business_connection(connection_id)
+    if not conn or not conn.user:
+        return None
+    first = CLOCK_SUFFIX_RE.sub("", conn.user.first_name or "").strip()
+    last = CLOCK_SUFFIX_RE.sub("", conn.user.last_name or "").strip()
+    if not first:
+        return None
+    return {"f": first, "l": last}
+
+
+async def get_name_parts(connection_id):
+    """Сохранённое базовое имя; битые/старые значения (вроде User123...) игнорируются."""
+    raw = await get_base_name(connection_id)
+    if raw:
+        try:
+            d = json.loads(raw)
+            if isinstance(d, dict) and d.get("f") and not re.fullmatch(r"User\d+", d["f"]):
+                return d
+        except Exception:
+            pass
+    parts = await fetch_real_name(connection_id)
+    if parts:
+        await save_base_name(connection_id, json.dumps(parts, ensure_ascii=False))
+    return parts
+
+
+async def restore_business_name(user_id):
+    """Вернуть имя без времени (при выключении функции)."""
+    cid = await get_user_connection(user_id)
+    if not cid:
+        return
+    try:
+        parts = await get_name_parts(cid)
+        if not parts:
+            return
+        async with name_update_lock:
+            await bot_ref.set_business_account_name(
+                business_connection_id=cid, first_name=parts["f"][:64],
+                last_name=parts["l"][:64] or None)
+        last_set_names.pop(cid, None)
+    except Exception as e:
+        log.warning("restore name for %s failed: %s", user_id, e)
+
+
 async def update_all_business_names():
     while True:
         try:
@@ -4224,24 +4285,23 @@ async def update_all_business_names():
                 user_id = row[1]
                 tz = row[2] or "UTC"
                 try:
-                    base_name = await get_base_name(connection_id)
-                    if not base_name:
-                        try:
-                            info = await bot_ref.get_business_account_name(
-                                business_connection_id=connection_id
-                            )
-                            base_name = info.first_name or f"User{user_id}"
-                        except Exception:
-                            base_name = f"User{user_id}"
-                        await save_base_name(connection_id, base_name)
+                    parts = await get_name_parts(connection_id)
+                    if not parts:
+                        log.warning("name for %s: не удалось получить имя, пропускаю", user_id)
+                        continue
                     clock = local_now(tz).strftime("%H:%M")
-                    desired = f"{base_name} [{clock}]"[:64]
+                    suffix = f" [{clock}]"
+                    desired = parts["f"][:64 - len(suffix)] + suffix
+                    if last_set_names.get(connection_id) == desired:
+                        continue
                     try:
                         async with name_update_lock:
                             await bot_ref.set_business_account_name(
                                 business_connection_id=connection_id,
-                                first_name=desired
+                                first_name=desired,
+                                last_name=parts["l"][:64] or None
                             )
+                        last_set_names[connection_id] = desired
                     except Exception as e:
                         log.warning("set name for %s failed: %s", user_id, e)
                 except Exception as e:
@@ -4412,66 +4472,335 @@ async def _check_owner_command(message: Message):
     return owner_uid
 
 
-# ---------- .save ----------
+# ---------- Загрузка по ссылкам TikTok / YouTube ----------
+VIDEO_LINK_RE = re.compile(
+    r"https?://(?:[\w-]+\.)?(?:tiktok\.com|youtube\.com|youtu\.be)/[^\s]+", re.I)
+dl_pending = {}      # token -> данные кнопки
+dl_recent = {}       # (owner, url) -> время последнего предложения
+dl_sem = asyncio.Semaphore(2)
+link_offer_cache = {}
+
+
+async def get_link_offer(uid):
+    if uid in link_offer_cache:
+        return link_offer_cache[uid]
+    row = await db_fetchone("SELECT enabled FROM link_prefs WHERE user_id=?", (uid,))
+    val = bool(row[0]) if row else False
+    link_offer_cache[uid] = val
+    return val
+
+
+async def set_link_offer(uid, val):
+    await db_execute("INSERT OR REPLACE INTO link_prefs(user_id, enabled) VALUES(?,?)", (uid, int(val)))
+    link_offer_cache[uid] = bool(val)
+
+
+@router.callback_query(F.data == "linkdl:toggle")
+async def cb_linkdl_toggle(call: CallbackQuery):
+    if not await require_sub(call):
+        return
+    uid = call.from_user.id
+    await set_link_offer(uid, not await get_link_offer(uid))
+    await render_settings(call.message, uid, edit=True)
+    await call.answer("Сохранено")
+
+
+def _btn(text, data, style=None):
+    # style: "primary" (синяя) / "danger" (красная) — цветные кнопки Bot API; старые клиенты их игнорируют
+    kw = {"style": style} if style else {}
+    return InlineKeyboardButton(text=text, callback_data=data, **kw)
+
+
+def dl_prompt_kb(token):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_btn("✅ Да", f"dl:y:{token}", "primary"), _btn("❌ Нет", f"dl:n:{token}", "danger")],
+        [_btn("🎵 Скачать только звук", f"dl:a:{token}")],
+    ])
+
+
+def dl_prompt_text(who, url):
+    return (f"🎬 <b>Ссылка в чате</b> · {esc(who)}\n─────────────\n"
+            f"<code>{esc(url[:200])}</code>\n\nЗагрузить видео?")
+
+
+async def create_link_offer(bot: Bot, owner_uid: int, url: str, message: Message, force=False):
+    """Присылает владельцу в ЛС выбор: видео / отмена / только звук."""
+    now = time.time()
+    if not force:
+        if now - dl_recent.get((owner_uid, url), 0) < 600:
+            return False
+        dl_recent[(owner_uid, url)] = now
+    if len(dl_pending) > 200:
+        for k in [k for k, v in dl_pending.items() if now - v["ts"] > 3600]:
+            dl_pending.pop(k, None)
+        for k in [k for k, v in dl_recent.items() if now - v > 600]:
+            dl_recent.pop(k, None)
+    token = f"{random.getrandbits(40):010x}"
+    who = (message.chat.full_name if message.chat else "") or "чат"
+    dl_pending[token] = {"owner": owner_uid, "url": url, "ts": now, "busy": False,
+                         "bc": message.business_connection_id, "chat": message.chat.id}
+    try:
+        await bot.send_message(owner_uid, dl_prompt_text(who, url), reply_markup=dl_prompt_kb(token))
+        return True
+    except Exception as e:
+        log.warning("link offer failed: %s", e)
+        dl_pending.pop(token, None)
+        return False
+
+
+async def offer_link_download(message: Message, owner_uid: int, bot: Bot):
+    text = message.text or message.caption or ""
+    if text.lstrip().startswith("."):
+        return
+    m = VIDEO_LINK_RE.search(text)
+    if not m or not await get_link_offer(owner_uid) or await is_banned(owner_uid):
+        return
+    await create_link_offer(bot, owner_uid, m.group(0).rstrip(".,)!?»\"'"), message)
+
+
+def _ytdlp_audio(url: str, outdir: str) -> tuple[str, str]:
+    has_ff = bool(shutil.which("ffmpeg"))
+    opts = {
+        "outtmpl": os.path.join(outdir, "%(id)s.%(ext)s"),
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "quiet": True, "no_warnings": True, "noplaylist": True,
+        "max_filesize": DOWNLOAD_MAX_MB * 1024 * 1024,
+        "retries": 2, "socket_timeout": 30,
+    }
+    if has_ff:
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
+                                   "preferredcodec": "mp3", "preferredquality": "192"}]
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        path = ydl.prepare_filename(info)
+        if has_ff:
+            path = os.path.splitext(path)[0] + ".mp3"
+        return path, info.get("title", "") or "Аудио"
+
+
+async def _tikwm_audio(url: str, outdir: str) -> tuple[str, str]:
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        r = await client.get("https://www.tikwm.com/api/", params={"url": url})
+        r.raise_for_status()
+        data = r.json()
+        if data.get("code") != 0:
+            raise RuntimeError(data.get("msg", "tikwm error"))
+        info = data.get("data", {})
+        link = info.get("music")
+        if not link:
+            raise RuntimeError("Звук не найден")
+        if not link.startswith("http"):
+            link = "https://www.tikwm.com" + link
+        filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp3")
+        async with client.stream("GET", link) as resp:
+            resp.raise_for_status()
+            with open(filepath, "wb") as f:
+                async for chunk in resp.aiter_bytes(65536):
+                    f.write(chunk)
+        return filepath, (info.get("music_info") or {}).get("title") or info.get("title") or "TikTok"
+
+
+async def download_audio(url: str, outdir: str) -> tuple[str, str]:
+    errors = []
+    if YTDLP_OK:
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(None, _ytdlp_audio, url, outdir)
+        except Exception as e:
+            errors.append(f"yt-dlp: {str(e)[:100]}")
+    if "tiktok.com" in url:
+        try:
+            return await _tikwm_audio(url, outdir)
+        except Exception as e:
+            errors.append(f"tikwm: {str(e)[:100]}")
+    raise RuntimeError("Не удалось получить звук. " + " | ".join(errors)[:300])
+
+
+async def fetch_and_send(bot: Bot, url: str, audio: bool, chat_id: int, bc, premium: bool):
+    """Скачивает видео/звук и отправляет в чат (через бизнес-соединение, если оно есть)."""
+    tmpdir = tempfile.mkdtemp(prefix="dl_")
+    try:
+        async with dl_sem:
+            filepath, title = await (download_audio if audio else download_video)(url, tmpdir)
+        if not filepath or not os.path.exists(filepath):
+            raise RuntimeError("Файл не найден")
+        size_mb = os.path.getsize(filepath) / 1024 / 1024
+        if size_mb > DOWNLOAD_MAX_MB:
+            raise RuntimeError(f"Файл слишком большой ({size_mb:.1f} МБ)")
+        icon = "🎵" if audio else "🎬"
+        caption = with_watermark(f"{icon} <b>{esc(title) or 'Видео'}</b>", premium)
+        f = FSInputFile(filepath)
+        ext = os.path.splitext(filepath)[1].lower()
+        kw = {"business_connection_id": bc} if bc else {}
+        if audio and ext in (".mp3", ".m4a"):
+            await bot.send_audio(chat_id, f, caption=caption, **kw)
+        elif audio:
+            await bot.send_document(chat_id, f, caption=caption, **kw)
+        else:
+            await bot.send_video(chat_id, f, caption=caption, **kw)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@router.callback_query(F.data.startswith("dl:"))
+async def cb_download(call: CallbackQuery, bot: Bot):
+    if not await require_sub(call):
+        return
+    try:
+        _, act, token = call.data.split(":")
+    except ValueError:
+        await call.answer()
+        return
+    item = dl_pending.get(token)
+    if not item or item["owner"] != call.from_user.id:
+        await call.answer("Кнопка устарела", show_alert=True)
+        return
+
+    if act == "n":
+        dl_pending.pop(token, None)
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+        await call.answer()
+        return
+
+    if act not in ("y", "a"):
+        await call.answer()
+        return
+    if item["busy"]:
+        await call.answer("Уже загружаю…")
+        return
+    item["busy"] = True
+    await call.answer()
+    audio = act == "a"
+    prompt_msg = call.message
+    try:
+        await prompt_msg.edit_text("⏳ <i>Загружаю звук…</i>" if audio else "⏳ <i>Загружаю видео…</i>")
+    except Exception:
+        pass
+
+    premium = await is_premium(item["owner"])
+    try:
+        await fetch_and_send(bot, item["url"], audio, item["chat"] if item.get("bc") else item["owner"],
+                             item.get("bc"), premium)
+        dl_pending.pop(token, None)
+        try:
+            await prompt_msg.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        log.error("link download failed: %s", e)
+        try:
+            await prompt_msg.edit_text(
+                dl_prompt_text("", item["url"]) + f"\n\n<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> "
+                f"Не удалось: <code>{esc(str(e)[:200])}</code>",
+                reply_markup=dl_prompt_kb(token))
+        except Exception:
+            pass
+    finally:
+        item["busy"] = False
+
+
+# ---------- .save (по команде: тот же выбор, что и в авто-режиме) ----------
 @router.business_message(F.text.regexp(r"^\.save\s*$"))
 async def business_save(message: Message, bot: Bot):
     owner_uid = await _check_owner_command(message)
     if not owner_uid:
         return
     await save_business_message(message, owner_uid)
-    premium = await is_premium(owner_uid)
 
-    target_text = ""
-    if message.reply_to_message and message.reply_to_message.text:
-        target_text = message.reply_to_message.text
+    bc = message.business_connection_id
+    r = message.reply_to_message
+    m = VIDEO_LINK_RE.search((r.text or r.caption or "") if r else "")
+    if not m:
+        try:
+            await bot.edit_message_text(
+                chat_id=message.chat.id, message_id=message.message_id,
+                text="<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Ответьте <code>.save</code> на сообщение со ссылкой TikTok/YouTube.",
+                business_connection_id=bc)
+        except Exception as e:
+            log.warning("save edit: %s", e)
+        return
+    ok = await create_link_offer(bot, owner_uid, m.group(0).rstrip(".,)!?»\"'"), message, force=True)
+    if ok:
+        try:
+            await bot.delete_business_messages(business_connection_id=bc,
+                                               message_ids=[message.message_id])
+        except Exception:
+            pass
     else:
-        target_text = message.text or ""
-    match = URL_RE.search(target_text)
-    if not match:
-        await bot.edit_message_text(
-            chat_id=message.chat.id, message_id=message.message_id,
-            text="<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Ответьте командой <code>.save</code> на сообщение со ссылкой.",
-            business_connection_id=message.business_connection_id
-        )
+        try:
+            await bot.edit_message_text(
+                chat_id=message.chat.id, message_id=message.message_id,
+                text="<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Не удалось отправить выбор. Откройте бота в личке: /start",
+                business_connection_id=bc)
+        except Exception:
+            pass
+
+
+# ---------- .circle (видео → кружок) ----------
+CIRCLE_MAX_MB = 20   # Bot API не отдаёт боту файлы больше 20 МБ
+
+
+@router.business_message(F.text.regexp(r"^\.circle\s*$"))
+async def business_circle(message: Message, bot: Bot):
+    owner_uid = await _check_owner_command(message)
+    if not owner_uid:
+        return
+    await save_business_message(message, owner_uid)
+
+    bc = message.business_connection_id
+    chat_id = message.chat.id
+
+    async def edit(text):
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=message.message_id,
+                                        text=text, business_connection_id=bc)
+        except Exception as e:
+            log.warning("circle edit: %s", e)
+
+    r = message.reply_to_message
+    media = None
+    if r:
+        media = r.video or r.animation or r.video_note
+        if not media and r.document and (r.document.mime_type or "").startswith("video/"):
+            media = r.document
+    if not media:
+        await edit("<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Ответьте командой <code>.circle</code> на видео.")
+        return
+    if (getattr(media, "file_size", 0) or 0) > CIRCLE_MAX_MB * 1024 * 1024:
+        await edit(f"<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Видео слишком большое (макс. {CIRCLE_MAX_MB} МБ).")
+        return
+    if not shutil.which("ffmpeg"):
+        await edit("<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> На сервере не установлен <code>ffmpeg</code>.")
         return
 
-    url = match.group(0).rstrip(".,)")
-    await bot.edit_message_text(
-        chat_id=message.chat.id, message_id=message.message_id,
-        text="<tg-emoji emoji-id='5445265116754897405'>📥</tg-emoji> <i>Загружаю видео…</i>",
-        business_connection_id=message.business_connection_id
-    )
-
-    tmpdir = tempfile.mkdtemp(prefix="save_")
+    await edit("⭕ <i>Делаю кружок…</i>")
+    tmpdir = tempfile.mkdtemp(prefix="circle_")
     try:
-        filepath, title = await download_video(url, tmpdir)
-        if not filepath or not os.path.exists(filepath):
-            raise RuntimeError("Файл не найден")
-        size_mb = os.path.getsize(filepath) / 1024 / 1024
-        if size_mb > DOWNLOAD_MAX_MB:
-            raise RuntimeError(f"Файл слишком большой ({size_mb:.1f} МБ)")
-        caption = f"<tg-emoji emoji-id='5444858026869679390'>🎬</tg-emoji> <b>{esc(title) or 'Видео'}</b>"
-        caption = with_watermark(caption, premium)
-        await bot.send_video(
-            chat_id=message.chat.id,
-            video=FSInputFile(filepath),
-            caption=caption,
-            business_connection_id=message.business_connection_id
-        )
+        src = os.path.join(tmpdir, "in.mp4")
+        dst = os.path.join(tmpdir, "out.mp4")
+        await bot.download(media.file_id, destination=src)
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", src, "-t", "60",
+            "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=480:480,format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+            "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", dst,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=120)
+        if proc.returncode != 0 or not os.path.exists(dst):
+            raise RuntimeError("ffmpeg: " + err.decode(errors="ignore")[-150:])
+        await bot.send_video_note(chat_id=chat_id, video_note=FSInputFile(dst), length=480,
+                                  business_connection_id=bc)
         try:
-            await bot.delete_business_messages(
-                business_connection_id=message.business_connection_id,
-                message_ids=[message.message_id]
-            )
+            await bot.delete_business_messages(business_connection_id=bc,
+                                               message_ids=[message.message_id])
         except Exception:
             pass
     except Exception as e:
-        log.error("save failed: %s", e)
-        await bot.edit_message_text(
-            chat_id=message.chat.id, message_id=message.message_id,
-            text=f"<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Не удалось загрузить: <code>{esc(str(e)[:200])}</code>",
-            business_connection_id=message.business_connection_id
-        )
+        log.error("circle failed: %s", e)
+        await edit(f"<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Не удалось: <code>{esc(str(e)[:200])}</code>")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -4951,7 +5280,8 @@ async def business_commands(message: Message, bot: Bot):
                 "<tg-emoji emoji-id='5445223416917422632'>🤖</tg-emoji> <b>BobMod команды</b>\n"
                 "─────────────\n"
                 "<code>.ai вопрос</code> · запрос к ИИ\n"
-                "<code>.save</code> (ответом) · загрузка видео\n"
+                "<code>.save</code> (ответом на ссылку) · выбор: видео или звук\n"
+                "<code>.circle</code> (ответом на видео) · кружок\n"
                 "<code>.anim текст</code> · анимация\n"
                 "<code>.qr текст</code> · QR-код\n"
                 "<code>.stt</code> (ответом) · расшифровка голосового (💎 Premium)\n"
@@ -5166,6 +5496,11 @@ async def business_message_handler(message: Message, bot: Bot):
         await strike_on_message(message, owner_uid)
     except Exception:
         log.exception("strike hook failed")
+
+    try:
+        await offer_link_download(message, owner_uid, bot)
+    except Exception:
+        log.exception("link offer hook failed")
 
     # === СОХРАНЕНИЕ МЕДИА ПО ОТВЕТУ (в т.ч. одноразовых) ===
     if sender.id == owner_uid:
