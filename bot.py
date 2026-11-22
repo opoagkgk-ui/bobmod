@@ -4518,13 +4518,25 @@ def dl_prompt_kb(token):
     ])
 
 
-def dl_prompt_text(who, url):
-    return (f"🎬 <b>Ссылка в чате</b> · {esc(who)}\n─────────────\n"
-            f"<code>{esc(url[:200])}</code>\n\nЗагрузить видео?")
+def dl_prompt_text(url):
+    return f"🎬 <b>Загрузить видео?</b>\n<code>{esc(url[:120])}</code>"
 
 
-async def create_link_offer(bot: Bot, owner_uid: int, url: str, message: Message, force=False):
-    """Присылает владельцу в ЛС выбор: видео / отмена / только звук."""
+async def dl_delete_prompt(bot: Bot, item, msg):
+    """Удаляет сообщение с выбором (в чате — через бизнес-соединение)."""
+    try:
+        if item.get("bc"):
+            await bot.delete_business_messages(business_connection_id=item["bc"],
+                                               message_ids=[msg.message_id])
+        else:
+            await msg.delete()
+    except Exception as e:
+        log.warning("delete prompt failed: %s", e)
+
+
+async def create_link_offer(bot: Bot, owner_uid: int, url: str, message: Message,
+                            force=False, reply_to=None):
+    """Отправляет в переписку выбор: видео / отмена / только звук."""
     now = time.time()
     if not force:
         if now - dl_recent.get((owner_uid, url), 0) < 600:
@@ -4536,11 +4548,15 @@ async def create_link_offer(bot: Bot, owner_uid: int, url: str, message: Message
         for k in [k for k, v in dl_recent.items() if now - v > 600]:
             dl_recent.pop(k, None)
     token = f"{random.getrandbits(40):010x}"
-    who = (message.chat.full_name if message.chat else "") or "чат"
     dl_pending[token] = {"owner": owner_uid, "url": url, "ts": now, "busy": False,
                          "bc": message.business_connection_id, "chat": message.chat.id}
     try:
-        await bot.send_message(owner_uid, dl_prompt_text(who, url), reply_markup=dl_prompt_kb(token))
+        bc = message.business_connection_id
+        kw = {"business_connection_id": bc} if bc else {}
+        if reply_to:
+            kw["reply_to_message_id"] = reply_to
+        await bot.send_message(message.chat.id if bc else owner_uid, dl_prompt_text(url),
+                               reply_markup=dl_prompt_kb(token), **kw)
         return True
     except Exception as e:
         log.warning("link offer failed: %s", e)
@@ -4555,7 +4571,8 @@ async def offer_link_download(message: Message, owner_uid: int, bot: Bot):
     m = VIDEO_LINK_RE.search(text)
     if not m or not await get_link_offer(owner_uid) or await is_banned(owner_uid):
         return
-    await create_link_offer(bot, owner_uid, m.group(0).rstrip(".,)!?»\"'"), message)
+    await create_link_offer(bot, owner_uid, m.group(0).rstrip(".,)!?»\"'"), message,
+                            reply_to=message.message_id)
 
 
 def _ytdlp_audio(url: str, outdir: str) -> tuple[str, str]:
@@ -4644,24 +4661,27 @@ async def fetch_and_send(bot: Bot, url: str, audio: bool, chat_id: int, bc, prem
 
 @router.callback_query(F.data.startswith("dl:"))
 async def cb_download(call: CallbackQuery, bot: Bot):
-    if not await require_sub(call):
-        return
     try:
         _, act, token = call.data.split(":")
     except ValueError:
         await call.answer()
         return
     item = dl_pending.get(token)
-    if not item or item["owner"] != call.from_user.id:
+    if not item:
         await call.answer("Кнопка устарела", show_alert=True)
+        return
+    # Нажимать могут оба участника чата: владелец и собеседник.
+    # Подписка на канал нужна только владельцу (за ним лимиты и водяной знак).
+    uid = call.from_user.id
+    if uid not in (item["owner"], item["chat"]):
+        await call.answer()
+        return
+    if uid == item["owner"] and not await require_sub(call):
         return
 
     if act == "n":
         dl_pending.pop(token, None)
-        try:
-            await call.message.delete()
-        except Exception:
-            pass
+        await dl_delete_prompt(bot, item, call.message)
         await call.answer()
         return
 
@@ -4685,15 +4705,12 @@ async def cb_download(call: CallbackQuery, bot: Bot):
         await fetch_and_send(bot, item["url"], audio, item["chat"] if item.get("bc") else item["owner"],
                              item.get("bc"), premium)
         dl_pending.pop(token, None)
-        try:
-            await prompt_msg.delete()
-        except Exception:
-            pass
+        await dl_delete_prompt(bot, item, prompt_msg)
     except Exception as e:
         log.error("link download failed: %s", e)
         try:
             await prompt_msg.edit_text(
-                dl_prompt_text("", item["url"]) + f"\n\n<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> "
+                dl_prompt_text(item["url"]) + f"\n\n<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> "
                 f"Не удалось: <code>{esc(str(e)[:200])}</code>",
                 reply_markup=dl_prompt_kb(token))
         except Exception:
@@ -4722,7 +4739,8 @@ async def business_save(message: Message, bot: Bot):
         except Exception as e:
             log.warning("save edit: %s", e)
         return
-    ok = await create_link_offer(bot, owner_uid, m.group(0).rstrip(".,)!?»\"'"), message, force=True)
+    ok = await create_link_offer(bot, owner_uid, m.group(0).rstrip(".,)!?»\"'"), message, force=True,
+                                  reply_to=r.message_id)
     if ok:
         try:
             await bot.delete_business_messages(business_connection_id=bc,
@@ -4733,7 +4751,7 @@ async def business_save(message: Message, bot: Bot):
         try:
             await bot.edit_message_text(
                 chat_id=message.chat.id, message_id=message.message_id,
-                text="<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Не удалось отправить выбор. Откройте бота в личке: /start",
+                text="<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Не удалось отправить выбор. Попробуйте ещё раз.",
                 business_connection_id=bc)
         except Exception:
             pass
