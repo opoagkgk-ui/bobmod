@@ -5969,8 +5969,8 @@ def winter_greeting_header() -> str:
         return ""
     return (
         "❄️ ❅ ❆ <b>Зима пришла в BobMod!</b> ❆ ❅ ❄️\n"
-        f"🎄 <i>По боту спрятаны {TOYS_TOTAL} ёлочных игрушек — найди все "
-        f"и получи Premium на {TOYS_PRIZE_DAYS} дней!</i>\n\n"
+        f"🎄 <i>По боту спрятаны {TOYS_TOTAL} ёлочных игрушек — первые {TOYS_MAX_WINNERS}, "
+        f"кто соберёт все, получат Premium на {TOYS_PRIZE_DAYS} дней!</i>\n\n"
     )
 
 
@@ -5993,14 +5993,32 @@ def winter_main_menu():
 
 
 # ---------- Игрушки ----------
-def user_toy_spots(user_id: int) -> list[str]:
-    seed = hashlib.sha256(f"{WINTER_SALT}:{user_id}".encode()).hexdigest()
+TOYS_MAX_WINNERS = 3
+_toys_lock = asyncio.Lock()
+_toys_finished_cache = False
+
+
+def user_toy_spots(user_id: int = 0) -> list[str]:
+    """Одинаковые 5 мест для всех. Зависят от секретного WINTER_SALT."""
+    seed = hashlib.sha256(f"{WINTER_SALT}:toys".encode()).hexdigest()
     return random.Random(seed).sample(TOY_SPOTS, TOYS_TOTAL)
 
 
 def toy_emoji(user_id: int, spot: str) -> str:
-    h = int(hashlib.sha256(f"{WINTER_SALT}:{user_id}:{spot}".encode()).hexdigest(), 16)
+    h = int(hashlib.sha256(f"{WINTER_SALT}:{spot}".encode()).hexdigest(), 16)
     return TOY_EMOJIS[h % len(TOY_EMOJIS)]
+
+
+async def toys_winner_count() -> int:
+    return int(await db_fetchval(
+        "SELECT COUNT(*) FROM winter_meta WHERE key LIKE 'toys_reward:%'", (), 0) or 0)
+
+
+async def toys_finished() -> bool:
+    global _toys_finished_cache
+    if not _toys_finished_cache and await toys_winner_count() >= TOYS_MAX_WINNERS:
+        _toys_finished_cache = True
+    return _toys_finished_cache
 
 
 async def found_toys(user_id: int) -> set[str]:
@@ -6027,7 +6045,8 @@ class WinterToyInjector(BaseRequestMiddleware):
             ctx["used"] = True
             try:
                 uid, spot = ctx["uid"], ctx["spot"]
-                if spot in user_toy_spots(uid) and spot not in await found_toys(uid):
+                if (spot in user_toy_spots(uid) and not await toys_finished()
+                        and spot not in await found_toys(uid)):
                     markup = method.reply_markup
                     rows = list(markup.inline_keyboard) if isinstance(markup, InlineKeyboardMarkup) else []
                     if markup is None or isinstance(markup, InlineKeyboardMarkup):
@@ -6203,11 +6222,16 @@ async def cb_toy_progress(call: CallbackQuery):
     mine = user_toy_spots(uid)
     line = " ".join(toy_emoji(uid, s) if s in found else "▫️" for s in mine)
     text = f"🎄 <b>Ёлочные игрушки</b>\n\n{line}\n\nНайдено: <b>{len(found & set(mine))}/{TOYS_TOTAL}</b>\n\n"
-    if len(found & set(mine)) >= TOYS_TOTAL:
-        text += f"✅ Все игрушки собраны, Premium на {TOYS_PRIZE_DAYS} дней получен!"
+    winners = await toys_winner_count()
+    won = await db_fetchone("SELECT 1 FROM winter_meta WHERE key=?", (f"toys_reward:{uid}",))
+    if won:
+        text += f"✅ Ты в числе победителей! Premium на {TOYS_PRIZE_DAYS} дней получен."
+    elif winners >= TOYS_MAX_WINNERS:
+        text += f"⛄ Охота закончилась — все {TOYS_MAX_WINNERS} приза уже разобрали."
     else:
-        text += ("Игрушки спрятаны в разных разделах и командах бота — у каждого свои места. "
-                 f"Собери все {TOYS_TOTAL} и получи Premium на {TOYS_PRIZE_DAYS} дней!")
+        text += ("Игрушки спрятаны в разных разделах и командах бота. "
+                 f"Первые {TOYS_MAX_WINNERS}, кто соберёт все {TOYS_TOTAL}, получат Premium "
+                 f"на {TOYS_PRIZE_DAYS} дней!\nОсталось призов: <b>{TOYS_MAX_WINNERS - winners}</b>")
     kb = InlineKeyboardMarkup(inline_keyboard=[back_button()])
     try:
         await call.message.edit_text(text, reply_markup=kb)
@@ -6221,7 +6245,10 @@ async def cb_toy_collect(call: CallbackQuery):
     uid = call.from_user.id
     spot = call.data[4:]
     if not winter_decor_active(uid) or spot not in user_toy_spots(uid):
-        await call.answer("Эта игрушка не твоя 🙃", show_alert=True)
+        await call.answer("Тут игрушки нет 🙃", show_alert=True)
+        return
+    if await toys_finished():
+        await call.answer(f"⛄ Охота закончилась — все {TOYS_MAX_WINNERS} приза уже разобрали.", show_alert=True)
         return
     try:
         res = await db_execute_strict(
@@ -6240,19 +6267,52 @@ async def cb_toy_collect(call: CallbackQuery):
         await call.answer("Эта игрушка уже в твоей коллекции 🎄")
         return
     count = len(await found_toys(uid) & set(user_toy_spots(uid)))
+    if count >= TOYS_TOTAL and uid == owner_id:
+        await call.answer("🧪 Тест: все игрушки собраны. Владелец в розыгрыше не участвует.", show_alert=True)
+        return
     if count >= TOYS_TOTAL:
-        claimed = await db_execute_strict(
-            "INSERT INTO winter_meta(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO NOTHING RETURNING key",
-            (f"toys_reward:{uid}", utcnow().isoformat()),
-        )
+        async with _toys_lock:
+            place = await toys_winner_count() + 1
+            if place > TOYS_MAX_WINNERS:
+                await call.answer(
+                    f"😔 Все {TOYS_TOTAL} игрушек собраны, но призы уже разобрали первые "
+                    f"{TOYS_MAX_WINNERS} охотника. Повезёт в следующий раз!", show_alert=True)
+                return
+            claimed = await db_execute_strict(
+                "INSERT INTO winter_meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO NOTHING RETURNING key",
+                (f"toys_reward:{uid}", utcnow().isoformat()),
+            )
         if claimed.rows:
             until = await grant_premium(uid, days=TOYS_PRIZE_DAYS)
             await call.answer(
-                f"🎉 Все {TOYS_TOTAL} игрушек собраны!\nPremium на {TOYS_PRIZE_DAYS} дней "
+                f"🎉 Ты {place}-й, кто собрал все {TOYS_TOTAL} игрушек!\nPremium на {TOYS_PRIZE_DAYS} дней "
                 f"активен до {until.astimezone(MSK).strftime('%d.%m.%Y')}", show_alert=True)
+            u = call.from_user
+            note = (f"🎄 <b>Игрушки: победитель #{place}</b>\n"
+                    f"{_user_label(u.first_name, u.username, uid)} (<code>{uid}</code>)\n"
+                    f"Выдан Premium на {TOYS_PRIZE_DAYS} дней")
+            if place >= TOYS_MAX_WINNERS:
+                note += f"\n\n⛄ Все {TOYS_MAX_WINNERS} приза разобраны — охота за игрушками завершена."
+            try:
+                await bot_ref.send_message(owner_id, note)
+            except Exception:
+                log.warning("winter: не удалось уведомить владельца о победителе игрушек")
             return
     await call.answer(f"{toy_emoji(uid, spot)} Игрушка найдена! {count}/{TOYS_TOTAL}", show_alert=True)
+
+
+@router.message(Command("toyspots"))
+async def cmd_toy_spots(message: Message):
+    if message.from_user.id != owner_id:
+        return
+    winners = await toys_winner_count()
+    await message.answer(
+        "🎄 <b>Где спрятаны игрушки</b>\n\n"
+        + "\n".join(f"{toy_emoji(0, s)} <code>{s}</code>" for s in user_toy_spots())
+        + f"\n\nПобедителей: <b>{winners}/{TOYS_MAX_WINNERS}</b>\n"
+        "<i>Чтобы потестировать заново, удали свои строки из winter_toys.</i>"
+    )
 
 
 @router.message(Command("wintertop"))
