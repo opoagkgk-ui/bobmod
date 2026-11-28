@@ -368,6 +368,13 @@ async def init_db():
             user_id INTEGER NOT NULL, spot TEXT NOT NULL, found_at TEXT,
             PRIMARY KEY (user_id, spot)
         )""",
+        """CREATE TABLE IF NOT EXISTS peer_profiles (
+            owner_id INTEGER NOT NULL, peer_id INTEGER NOT NULL,
+            first_name TEXT, last_name TEXT, username TEXT,
+            photo_uid TEXT, photo_file_id TEXT, photo_checked TEXT, last_seen TEXT,
+            PRIMARY KEY (owner_id, peer_id)
+        )""",
+        "CREATE TABLE IF NOT EXISTS spy_off (user_id INTEGER PRIMARY KEY)",
         """CREATE TABLE IF NOT EXISTS winter_meta (
             key TEXT PRIMARY KEY, value TEXT
         )""",
@@ -1451,6 +1458,8 @@ async def cmd_help(message: Message):
         "<code>.ai вопрос</code> — запрос к ИИ\n"
         "<code>.save</code> (ответом на ссылку) — выбор: видео или звук\n"
         "<code>.circle</code> (ответом на видео) — сделать кружок\n"
+        "<code>.pub</code> (ответом на фото/видео) — выложить историю\n"
+        "/spy — слежка за сменой имени и аватарки собеседников\n"
         "<i>Автопредложение скачать по ссылке включается в настройках</i>\n"
         "<code>.anim текст</code> — анимация текста\n"
         "<code>.qr текст</code> — QR-код\n"
@@ -1982,7 +1991,7 @@ async def cb_help(call: CallbackQuery):
     text = (
         "<b><tg-emoji emoji-id='5445094086862205639'>📖</tg-emoji> Возможности бота</b>\n─────────────\n"
         "<b>В бизнес-чатах:</b>\n"
-        "<code>.ai</code> · <code>.save</code> · <code>.circle</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
+        "<code>.ai</code> · <code>.save</code> · <code>.circle</code> · <code>.pub</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
         "<code>.whois</code> · <code>.typing</code> · <code>.mute</code>\n"
         "<code>.nomute</code> · <code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>\n\n"
         "<b><tg-emoji emoji-id='5445223416917422632'>💎</tg-emoji> Premium:</b>\n"
@@ -4770,6 +4779,291 @@ async def business_save(message: Message, bot: Bot):
             pass
 
 
+# ============================================================
+# 👀 СЛЕЖКА ЗА ПРОФИЛЕМ СОБЕСЕДНИКОВ
+# ============================================================
+SPY_PHOTO_CHECK_SECONDS = 3 * 3600   # как часто проверять аватарку одного собеседника
+SPY_ACTIVE_DAYS = 14                 # фоновая проверка только для недавних собеседников
+
+
+async def spy_enabled(owner_uid: int) -> bool:
+    row = await db_fetchone("SELECT 1 FROM spy_off WHERE user_id=?", (owner_uid,))
+    return row is None
+
+
+async def _peer_photo(peer_id: int):
+    """(unique_id, file_id) текущей аватарки или (None, None)."""
+    try:
+        res = await bot_ref.get_user_profile_photos(peer_id, limit=1)
+        if res and res.photos:
+            p = res.photos[0][-1]
+            return p.file_unique_id, p.file_id
+    except Exception:
+        pass
+    return None, None
+
+
+def _peer_title(first, last, username, peer_id):
+    name = " ".join(x for x in (first, last) if x) or f"id{peer_id}"
+    tail = f" (@{esc(username)})" if username else ""
+    return f"<b>{esc(name)}</b>{tail}"
+
+
+async def _spy_notify(owner_uid: int, text: str, photos: list | None = None):
+    try:
+        if photos:
+            from aiogram.types import InputMediaPhoto
+            media = [InputMediaPhoto(media=fid) for fid in photos if fid]
+            if len(media) >= 2:
+                media[0].caption = text
+                await bot_ref.send_media_group(owner_uid, media)
+                return
+            if media:
+                await bot_ref.send_photo(owner_uid, media[0].media, caption=text)
+                return
+        await bot_ref.send_message(owner_uid, text)
+    except Exception as e:
+        log.warning("spy notify %s: %s", owner_uid, e)
+
+
+async def spy_check_peer(owner_uid: int, peer_id: int, first=None, last=None, username=None,
+                         force_photo=False):
+    """Сравнивает профиль собеседника с сохранённым и сообщает владельцу об изменениях."""
+    if peer_id == owner_uid or not await spy_enabled(owner_uid):
+        return
+    row = await db_fetchone(
+        "SELECT first_name, last_name, username, photo_uid, photo_file_id, photo_checked "
+        "FROM peer_profiles WHERE owner_id=? AND peer_id=?", (owner_uid, peer_id))
+    now = utcnow()
+    have_names = first is not None
+    if row is None:
+        uid_, fid = await _peer_photo(peer_id)
+        await db_execute(
+            "INSERT OR IGNORE INTO peer_profiles(owner_id, peer_id, first_name, last_name, username, "
+            "photo_uid, photo_file_id, photo_checked, last_seen) VALUES(?,?,?,?,?,?,?,?,?)",
+            (owner_uid, peer_id, first or "", last or "", username or "", uid_ or "", fid or "",
+             now.isoformat(), now.isoformat()))
+        return  # первая встреча — запоминаем, не уведомляем
+
+    old_first, old_last, old_user, old_puid, old_pfid, checked = row
+    who = _peer_title(first if have_names else old_first, last if have_names else old_last,
+                      username if have_names else old_user, peer_id)
+
+    if have_names:
+        changes = []
+        if (first or "", last or "") != (old_first or "", old_last or ""):
+            old_n = " ".join(x for x in (old_first, old_last) if x) or "—"
+            new_n = " ".join(x for x in (first, last) if x) or "—"
+            changes.append(f"✏️ Имя: <s>{esc(old_n)}</s> → <b>{esc(new_n)}</b>")
+        if (username or "") != (old_user or ""):
+            changes.append(f"🔗 Юзернейм: <s>{'@' + esc(old_user) if old_user else '—'}</s> → "
+                           f"<b>{'@' + esc(username) if username else '—'}</b>")
+        if changes:
+            await _spy_notify(owner_uid, f"👀 {who} изменил(а) профиль\n\n" + "\n".join(changes))
+        await db_execute(
+            "UPDATE peer_profiles SET first_name=?, last_name=?, username=?, last_seen=? "
+            "WHERE owner_id=? AND peer_id=?",
+            (first or "", last or "", username or "", now.isoformat(), owner_uid, peer_id))
+
+    try:
+        last_check = datetime.fromisoformat(checked) if checked else None
+    except ValueError:
+        last_check = None
+    if not force_photo and last_check and (now - last_check).total_seconds() < SPY_PHOTO_CHECK_SECONDS:
+        return
+    new_puid, new_pfid = await _peer_photo(peer_id)
+    await db_execute(
+        "UPDATE peer_profiles SET photo_uid=?, photo_file_id=?, photo_checked=? WHERE owner_id=? AND peer_id=?",
+        (new_puid or "", new_pfid or "", now.isoformat(), owner_uid, peer_id))
+    if (new_puid or "") == (old_puid or ""):
+        return
+    if new_puid and old_puid:
+        await _spy_notify(owner_uid, f"🖼 {who} сменил(а) аватарку\n<i>Слева — старая, справа — новая</i>",
+                          [old_pfid, new_pfid])
+    elif new_puid:
+        await _spy_notify(owner_uid, f"🖼 {who} поставил(а) аватарку", [new_pfid])
+    else:
+        await _spy_notify(owner_uid, f"🫥 {who} удалил(а) аватарку или скрыл(а) её\n<i>Последняя известная:</i>",
+                          [old_pfid])
+
+
+async def spy_loop():
+    """Фоном проверяет аватарки недавних собеседников, даже если они не пишут."""
+    await asyncio.sleep(120)
+    while True:
+        try:
+            cutoff = (utcnow() - timedelta(days=SPY_ACTIVE_DAYS)).isoformat()
+            stale = (utcnow() - timedelta(seconds=SPY_PHOTO_CHECK_SECONDS)).isoformat()
+            rows = await db_fetchall(
+                "SELECT owner_id, peer_id FROM peer_profiles WHERE last_seen >= ? "
+                "AND (photo_checked IS NULL OR photo_checked < ?) LIMIT 300", (cutoff, stale))
+            for owner_uid, peer_id in rows or []:
+                await spy_check_peer(owner_uid, peer_id, force_photo=True)
+                await asyncio.sleep(0.3)
+        except Exception:
+            log.exception("spy loop error")
+        await asyncio.sleep(600)
+
+
+@router.message(Command("spy"), F.chat.type == "private")
+async def cmd_spy(message: Message):
+    uid = message.from_user.id
+    if await spy_enabled(uid):
+        await db_execute("INSERT OR IGNORE INTO spy_off(user_id) VALUES(?)", (uid,))
+        await message.answer("🙈 Слежка за профилями собеседников <b>выключена</b>.\nВключить снова: /spy")
+    else:
+        await db_execute("DELETE FROM spy_off WHERE user_id=?", (uid,))
+        await message.answer(
+            "👀 Слежка <b>включена</b>.\n\n"
+            "Я сообщу, когда собеседник сменит имя, юзернейм или аватарку. "
+            "Аватарки проверяю примерно раз в 3 часа.\nВыключить: /spy")
+
+
+# ============================================================
+# 📸 .pub — ИСТОРИЯ ЧЕРЕЗ БОТА
+# ============================================================
+PUB_PERIODS = {6: 6 * 3600, 12: 12 * 3600, 24: 86400, 48: 2 * 86400}
+PUB_MAX_MB = 20
+
+
+def _story_photo_bytes(src_path: str) -> bytes:
+    """Вписывает фото в 1080x1920, фон — размытая копия того же фото."""
+    from PIL import Image, ImageFilter
+    W, H = 1080, 1920
+    img = Image.open(src_path).convert("RGB")
+    bg = img.copy()
+    scale = max(W / bg.width, H / bg.height)
+    bg = bg.resize((int(bg.width * scale) + 1, int(bg.height * scale) + 1))
+    left, top = (bg.width - W) // 2, (bg.height - H) // 2
+    bg = bg.crop((left, top, left + W, top + H)).filter(ImageFilter.GaussianBlur(40))
+    scale = min(W / img.width, H / img.height)
+    fg = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
+    bg.paste(fg, ((W - fg.width) // 2, (H - fg.height) // 2))
+    for q in (92, 85, 75, 65):
+        buf = BytesIO()
+        bg.save(buf, "JPEG", quality=q)
+        if buf.tell() <= 10 * 1024 * 1024:
+            return buf.getvalue()
+    return buf.getvalue()
+
+
+async def _story_video_file(src: str, dst: str):
+    """720x1280, H.265, до 60 сек — требования Telegram к видео-историям."""
+    vf = ("scale=720:1280:force_original_aspect_ratio=decrease,"
+          "pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p")
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-i", src, "-t", "60", "-vf", vf,
+        "-c:v", "libx265", "-preset", "veryfast", "-crf", "28", "-tag:v", "hvc1",
+        "-x265-params", "keyint=30:min-keyint=30:log-level=error",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dst,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    _, err = await asyncio.wait_for(proc.communicate(), timeout=180)
+    if proc.returncode != 0 or not os.path.exists(dst):
+        raise RuntimeError("ffmpeg: " + err.decode(errors="ignore")[-150:])
+    if os.path.getsize(dst) > 30 * 1024 * 1024:
+        raise RuntimeError("видео больше 30 МБ после сжатия")
+
+
+PUB_HELP = (
+    "📸 <b>.pub</b> — выложить историю\n"
+    "Ответь на фото или видео: <code>.pub</code>\n"
+    "Срок и подпись: <code>.pub 48 Всем привет!</code> (6, 12, 24 или 48 ч)"
+)
+
+
+@router.business_message(F.text.regexp(r"^\.pub(\s+[\s\S]*)?$") | F.caption.regexp(r"^\.pub(\s+[\s\S]*)?$"))
+async def business_pub(message: Message, bot: Bot):
+    owner_uid = await _resolve_owner(message)
+    if not owner_uid or not message.from_user or message.from_user.id != owner_uid:
+        return
+    if await is_banned(owner_uid):
+        return
+    await save_business_message(message, owner_uid)
+
+    bc = message.business_connection_id
+    chat_id = message.chat.id
+    is_caption_cmd = bool(message.caption and not message.text)
+
+    async def edit(text):
+        if is_caption_cmd:
+            try:
+                await bot.send_message(chat_id, text, business_connection_id=bc)
+            except Exception:
+                pass
+            return
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=message.message_id,
+                                        text=text, business_connection_id=bc)
+        except Exception as e:
+            log.warning("pub edit: %s", e)
+
+    args = ((message.text or message.caption or "")[4:]).strip()
+    period = 86400
+    first, _, rest = args.partition(" ")
+    if first.rstrip("чh").isdigit() and int(first.rstrip("чh")) in PUB_PERIODS:
+        period = PUB_PERIODS[int(first.rstrip("чh"))]
+        args = rest.strip()
+    caption = args[:2048] or None
+
+    src_msg = message if is_caption_cmd else message.reply_to_message
+    photo = video = None
+    if src_msg:
+        if src_msg.photo:
+            photo = src_msg.photo[-1]
+        elif src_msg.video or src_msg.animation or src_msg.video_note:
+            video = src_msg.video or src_msg.animation or src_msg.video_note
+        elif src_msg.document and (src_msg.document.mime_type or "").startswith("image/"):
+            photo = src_msg.document
+        elif src_msg.document and (src_msg.document.mime_type or "").startswith("video/"):
+            video = src_msg.document
+    if not photo and not video:
+        await edit(PUB_HELP)
+        return
+    media = photo or video
+    if (getattr(media, "file_size", 0) or 0) > PUB_MAX_MB * 1024 * 1024:
+        await edit(f"⚠️ Файл слишком большой (макс. {PUB_MAX_MB} МБ).")
+        return
+    if video and not shutil.which("ffmpeg"):
+        await edit("⚠️ На сервере не установлен <code>ffmpeg</code> — видео выложить не получится.")
+        return
+
+    await edit("📸 <i>Готовлю историю…</i>")
+    from aiogram.types import InputStoryContentPhoto, InputStoryContentVideo
+    tmpdir = tempfile.mkdtemp(prefix="pub_")
+    try:
+        src = os.path.join(tmpdir, "in")
+        await bot.download(media.file_id, destination=src)
+        if photo:
+            data = await asyncio.to_thread(_story_photo_bytes, src)
+            content = InputStoryContentPhoto(photo=BufferedInputFile(data, "story.jpg"))
+        else:
+            dst = os.path.join(tmpdir, "story.mp4")
+            await _story_video_file(src, dst)
+            content = InputStoryContentVideo(video=FSInputFile(dst))
+        await bot.post_story(business_connection_id=bc, content=content, active_period=period,
+                             caption=caption)
+        hours = period // 3600
+        await edit(f"✅ История опубликована на <b>{hours} ч</b>")
+        if not is_caption_cmd:
+            await asyncio.sleep(3)
+            try:
+                await bot.delete_business_messages(business_connection_id=bc,
+                                                   message_ids=[message.message_id])
+            except Exception:
+                pass
+    except Exception as e:
+        err = str(e)
+        log.error("pub failed: %s", err)
+        if "right" in err.lower() or "STORIES" in err.upper() or "forbidden" in err.lower():
+            await edit("⚠️ У бота нет права на истории.\n"
+                       "Настройки → Telegram для бизнеса → Чат-боты → BobMod → "
+                       "включи <b>«Управление историями»</b>.")
+        else:
+            await edit(f"⚠️ Не удалось: <code>{esc(err[:200])}</code>")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 # ---------- .circle (видео → кружок) ----------
 CIRCLE_MAX_MB = 20   # Bot API не отдаёт боту файлы больше 20 МБ
 
@@ -5313,6 +5607,7 @@ async def business_commands(message: Message, bot: Bot):
                 "<code>.ai вопрос</code> · запрос к ИИ\n"
                 "<code>.save</code> (ответом на ссылку) · выбор: видео или звук\n"
                 "<code>.circle</code> (ответом на видео) · кружок\n"
+                "<code>.pub</code> (ответом на фото/видео) · история\n"
                 "<code>.anim текст</code> · анимация\n"
                 "<code>.qr текст</code> · QR-код\n"
                 "<code>.stt</code> (ответом) · расшифровка голосового (💎 Premium)\n"
@@ -5527,6 +5822,13 @@ async def business_message_handler(message: Message, bot: Bot):
         await strike_on_message(message, owner_uid)
     except Exception:
         log.exception("strike hook failed")
+
+    if sender.id != owner_uid and not sender.is_bot:
+        try:
+            await spy_check_peer(owner_uid, sender.id, sender.first_name or "",
+                                 sender.last_name or "", sender.username or "")
+        except Exception:
+            log.exception("spy hook failed")
 
     try:
         await offer_link_download(message, owner_uid, bot)
@@ -6366,6 +6668,7 @@ async def main():
     asyncio.create_task(weekly_publish_loop())
     asyncio.create_task(strike_reminder_loop())
     asyncio.create_task(winter_flush_loop())
+    asyncio.create_task(spy_loop())
     asyncio.create_task(winter_contest_loop())
 
     log.info("BobMod started. Owner: %s", owner_id)
