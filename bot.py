@@ -1459,6 +1459,7 @@ async def cmd_help(message: Message):
         "<code>.save</code> (ответом на ссылку) — выбор: видео или звук\n"
         "<code>.circle</code> (ответом на видео) — сделать кружок\n"
         "<code>.pub</code> (ответом на фото/видео) — выложить историю\n"
+        "<code>.fx 🎉 текст</code> — сообщение с анимацией\n"
         "/spy — слежка за сменой имени и аватарки собеседников\n"
         "<i>Автопредложение скачать по ссылке включается в настройках</i>\n"
         "<code>.anim текст</code> — анимация текста\n"
@@ -5062,6 +5063,65 @@ async def business_pub(message: Message, bot: Bot):
             await edit(f"⚠️ Не удалось: <code>{esc(err[:200])}</code>")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ---------- .fx — сообщение с эффектом ----------
+FX_EFFECTS = {
+    "🔥": "5104841245755180586",
+    "👍": "5107584321108051014",
+    "👎": "5104858069142078462",
+    "❤️": "5159385139981059251",
+    "❤": "5159385139981059251",
+    "🎉": "5046509860389126442",
+    "💩": "5046589136895476101",
+}
+FX_HELP = ("✨ <b>.fx</b> — сообщение с анимацией\n"
+           "<code>.fx 🎉 С днём рождения!</code>\n"
+           "Эффекты: 🔥 👍 👎 ❤️ 🎉 💩\n<i>Работает только в личных чатах</i>")
+
+
+@router.business_message(F.text.regexp(r"^\.fx(\s+[\s\S]*)?$"))
+async def business_fx(message: Message, bot: Bot):
+    owner_uid = await _resolve_owner(message)
+    if not owner_uid or not message.from_user or message.from_user.id != owner_uid:
+        return
+    if await is_banned(owner_uid):
+        return
+    bc = message.business_connection_id
+    chat_id = message.chat.id
+
+    async def edit(text):
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=message.message_id,
+                                        text=text, business_connection_id=bc)
+        except Exception as e:
+            log.warning("fx edit: %s", e)
+
+    args = message.text[3:].strip()
+    effect_id, body = None, args
+    for emo in sorted(FX_EFFECTS, key=len, reverse=True):
+        if args.startswith(emo):
+            effect_id, body = FX_EFFECTS[emo], args[len(emo):].strip()
+            break
+    if not effect_id or not body:
+        await edit(FX_HELP)
+        return
+    if message.chat.type != "private":
+        await edit("⚠️ Эффекты работают только в личных чатах.")
+        return
+    try:
+        await bot.send_message(chat_id, body, business_connection_id=bc,
+                               message_effect_id=effect_id, parse_mode=None,
+                               reply_to_message_id=message.reply_to_message.message_id
+                               if message.reply_to_message else None)
+    except Exception as e:
+        log.error("fx failed: %s", e)
+        await edit(f"⚠️ Telegram не дал отправить эффект: <code>{esc(str(e)[:200])}</code>")
+        return
+    try:
+        await bot.delete_business_messages(business_connection_id=bc, message_ids=[message.message_id])
+    except Exception:
+        pass
 
 
 # ---------- .circle (видео → кружок) ----------
