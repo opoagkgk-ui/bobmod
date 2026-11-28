@@ -375,10 +375,6 @@ async def init_db():
             PRIMARY KEY (owner_id, peer_id)
         )""",
         "CREATE TABLE IF NOT EXISTS spy_off (user_id INTEGER PRIMARY KEY)",
-        """CREATE TABLE IF NOT EXISTS emoji_map (
-            user_id INTEGER NOT NULL, emoji TEXT NOT NULL, custom_id TEXT NOT NULL,
-            PRIMARY KEY (user_id, emoji)
-        )""",
         """CREATE TABLE IF NOT EXISTS winter_meta (
             key TEXT PRIMARY KEY, value TEXT
         )""",
@@ -1464,7 +1460,6 @@ async def cmd_help(message: Message):
         "<code>.circle</code> (ответом на видео) — сделать кружок\n"
         "<code>.pub</code> (ответом на фото/видео) — выложить историю\n"
         "/spy — слежка за сменой имени и аватарки собеседников\n"
-        "✨ Премиум-эмодзи (Настройки) — обычные эмодзи сами меняются на кастомные\n"
         "<i>Автопредложение скачать по ссылке включается в настройках</i>\n"
         "<code>.anim текст</code> — анимация текста\n"
         "<code>.qr текст</code> — QR-код\n"
@@ -1528,7 +1523,6 @@ async def render_settings(msg_or_call, user_id, edit=False):
                               callback_data="savemode:cycle")],
         [InlineKeyboardButton(text=f"🔗 Загрузка по ссылкам: {'✅' if link_on else '❌'}",
                               callback_data="linkdl:toggle")],
-        [InlineKeyboardButton(text="✨ Премиум-эмодзи", callback_data="pem:menu")],
         [InlineKeyboardButton(text=f"🌍 Часовой пояс: {s['timezone']}", callback_data="tz:open")],
         [InlineKeyboardButton(text=f"🕐 Время в имени: {'✅' if s['time_in_nick_enabled'] else '❌'}",
                               callback_data="toggle:time_in_nick_enabled")],
@@ -2079,9 +2073,6 @@ async def cmd_cancel(message: Message):
     user = message.from_user
     if not user:
         return
-    if pemoji_flow.pop(user.id, None):
-        await message.answer("❌ Добавление премиум-эмодзи отменено.")
-        return
     if user.id in ai_games:
         ai_games.pop(user.id, None)
         await message.answer("❌ Игра остановлена")
@@ -2103,208 +2094,6 @@ async def cmd_cancel(message: Message):
 @router.message(F.chat.type == "private", F.sticker)
 async def strike_sticker_entry(message: Message):
     await collect_strike_sticker(message)
-
-
-# ============================================================
-# ✨ ПРЕМИУМ-ЭМОДЗИ: обычный эмодзи → кастомный в сообщениях
-# ============================================================
-from aiogram.types import MessageEntity
-
-PEMOJI_FREE_LIMIT = 3
-PEMOJI_PREMIUM_LIMIT = 20
-PACK_LINK_RE = re.compile(r"(?:https?://)?t\.me/(?:addemoji|addstickers)/([A-Za-z0-9_]+)", re.I)
-pemoji_flow: dict[int, dict] = {}
-_pemoji_cache: dict[int, dict[str, str]] = {}
-
-
-async def pemoji_map(user_id: int) -> dict[str, str]:
-    if user_id not in _pemoji_cache:
-        rows = await db_fetchall("SELECT emoji, custom_id FROM emoji_map WHERE user_id=?", (user_id,))
-        _pemoji_cache[user_id] = {str(r[0]): str(r[1]) for r in rows or []}
-    return _pemoji_cache[user_id]
-
-
-async def pemoji_limit(user_id: int) -> int:
-    return PEMOJI_PREMIUM_LIMIT if await is_premium(user_id) else PEMOJI_FREE_LIMIT
-
-
-def _u16(text: str, i: int) -> int:
-    return len(text[:i].encode("utf-16-le")) // 2
-
-
-def _is_single_emoji(s: str) -> bool:
-    s = s.strip()
-    return 0 < len(s) <= 8 and not any(ch.isalnum() and ord(ch) < 0x2000 for ch in s)
-
-
-async def render_pemoji(target, user_id: int, edit=True):
-    mapping = await pemoji_map(user_id)
-    limit = await pemoji_limit(user_id)
-    lines = [f"{e} → <tg-emoji emoji-id='{cid}'>{e}</tg-emoji>" for e, cid in mapping.items()]
-    text = (
-        "✨ <b>Премиум-эмодзи</b>\n─────────────\n"
-        "Пишешь в чатах обычный эмодзи — бот сам заменяет его на кастомный.\n\n"
-        + ("\n".join(lines) if lines else "<i>Пока нет замен</i>")
-        + f"\n\nЗамен: <b>{len(mapping)}/{limit}</b>"
-        + ("" if limit == PEMOJI_PREMIUM_LIMIT else f"  ·  с 💎 Premium до {PEMOJI_PREMIUM_LIMIT}")
-    )
-    rows = []
-    if len(mapping) < limit:
-        rows.append([InlineKeyboardButton(text="➕ Добавить замену", callback_data="pem:add")])
-    for i, e in enumerate(mapping):
-        rows.append([InlineKeyboardButton(text=f"🗑 Удалить {e}", callback_data=f"pem:del:{i}")])
-    rows.append(back_button("menu:settings"))
-    kb = InlineKeyboardMarkup(inline_keyboard=rows)
-    if edit:
-        try:
-            await target.edit_text(text, reply_markup=kb)
-            return
-        except TelegramBadRequest:
-            pass
-    await target.answer(text, reply_markup=kb)
-
-
-@router.callback_query(F.data == "pem:menu")
-async def cb_pem_menu(call: CallbackQuery):
-    pemoji_flow.pop(call.from_user.id, None)
-    await render_pemoji(call.message, call.from_user.id)
-    await call.answer()
-
-
-@router.callback_query(F.data == "pem:add")
-async def cb_pem_add(call: CallbackQuery):
-    uid = call.from_user.id
-    if len(await pemoji_map(uid)) >= await pemoji_limit(uid):
-        await call.answer("Лимит замен исчерпан", show_alert=True)
-        return
-    pemoji_flow[uid] = {"step": "emoji"}
-    await call.message.answer(
-        "1️⃣ Отправь <b>обычный эмодзи</b>, который нужно заменять. Например: ❤️\n\n<i>Отмена: /cancel</i>")
-    await call.answer()
-
-
-@router.callback_query(F.data.startswith("pem:del:"))
-async def cb_pem_del(call: CallbackQuery):
-    uid = call.from_user.id
-    mapping = await pemoji_map(uid)
-    try:
-        emoji = list(mapping)[int(call.data.split(":")[2])]
-    except (ValueError, IndexError):
-        await call.answer("Уже удалено")
-        return
-    await db_execute("DELETE FROM emoji_map WHERE user_id=? AND emoji=?", (uid, emoji))
-    _pemoji_cache.pop(uid, None)
-    await render_pemoji(call.message, uid)
-    await call.answer("Удалено")
-
-
-@router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
-                F.func(lambda m: m.from_user and m.from_user.id in pemoji_flow))
-async def pemoji_input(message: Message, bot: Bot):
-    uid = message.from_user.id
-    flow = pemoji_flow[uid]
-    text = message.text.strip()
-
-    if flow["step"] == "emoji":
-        if not _is_single_emoji(text):
-            await message.answer("⚠️ Нужен один обычный эмодзи, например ❤️. Попробуй ещё раз.")
-            return
-        flow.update(step="pack", emoji=text)
-        await message.answer(
-            f"2️⃣ Теперь пришли <b>ссылку на эмодзи-пак</b>, например:\n"
-            f"<code>https://t.me/addemoji/НазваниеПака</code>")
-        return
-
-    if flow["step"] == "pack":
-        m = PACK_LINK_RE.search(text)
-        if not m:
-            await message.answer("⚠️ Это не похоже на ссылку на эмодзи-пак. Нужна ссылка вида t.me/addemoji/…")
-            return
-        try:
-            pack = await bot.get_sticker_set(m.group(1))
-        except Exception:
-            await message.answer("⚠️ Не нашёл такой пак. Проверь ссылку.")
-            return
-        ids = [s.custom_emoji_id for s in pack.stickers if getattr(s, "custom_emoji_id", None)]
-        if not ids:
-            await message.answer("⚠️ Это обычный стикерпак, а нужен пак <b>эмодзи</b> (t.me/addemoji/…).")
-            return
-        flow.update(step="index", ids=ids, pack=pack.title)
-        preview = " ".join(f"<tg-emoji emoji-id='{cid}'>⭐</tg-emoji>" for cid in ids[:10])
-        await message.answer(
-            f"📦 <b>{esc(pack.title)}</b> — эмодзи в паке: <b>{len(ids)}</b>\n{preview}\n\n"
-            f"3️⃣ Напиши <b>номер</b> эмодзи по счёту (от 1 до {len(ids)}), "
-            f"на который заменять {flow['emoji']}")
-        return
-
-    if flow["step"] == "index":
-        ids = flow["ids"]
-        if not text.isdigit() or not 1 <= int(text) <= len(ids):
-            await message.answer(f"⚠️ Напиши число от 1 до {len(ids)}.")
-            return
-        cid = ids[int(text) - 1]
-        if len(await pemoji_map(uid)) >= await pemoji_limit(uid) and flow["emoji"] not in await pemoji_map(uid):
-            pemoji_flow.pop(uid, None)
-            await message.answer("⚠️ Лимит замен исчерпан.")
-            return
-        await db_execute(
-            "INSERT INTO emoji_map(user_id, emoji, custom_id) VALUES(?,?,?) "
-            "ON CONFLICT(user_id, emoji) DO UPDATE SET custom_id=excluded.custom_id",
-            (uid, flow["emoji"], cid))
-        _pemoji_cache.pop(uid, None)
-        e = flow["emoji"]
-        pemoji_flow.pop(uid, None)
-        await message.answer(
-            f"✅ Готово! {e} → <tg-emoji emoji-id='{cid}'>{e}</tg-emoji>\n\n"
-            "Теперь, когда ты напишешь этот эмодзи в чате, бот заменит его на кастомный.")
-        await render_pemoji(message, uid, edit=False)
-
-
-async def pemoji_apply(message: Message, owner_uid: int, bot: Bot):
-    """Редактирует исходящее сообщение владельца, подставляя кастомные эмодзи."""
-    text = message.text
-    if not text or text.lstrip().startswith("."):
-        return
-    mapping = await pemoji_map(owner_uid)
-    if not mapping:
-        return
-    old = list(message.entities or [])
-    taken = [(e.offset, e.offset + e.length) for e in old if e.type == "custom_emoji"]
-    new = []
-    # длинные эмодзи первыми, чтобы ❤️ не перекрывался ❤
-    keys = sorted(mapping, key=len, reverse=True)
-    variants = []
-    for k in keys:
-        variants.append((k, mapping[k]))
-        bare = k.replace("️", "")
-        if bare != k and bare not in mapping:
-            variants.append((bare, mapping[k]))
-    used = [False] * len(text)
-    for emo, cid in variants:
-        start = 0
-        while (i := text.find(emo, start)) != -1:
-            start = i + len(emo)
-            end = i + len(emo)
-            if end < len(text) and text[end] == "️" and not emo.endswith("️"):
-                end += 1
-            if any(used[i:end]):
-                continue
-            off, ln = _u16(text, i), _u16(text, end) - _u16(text, i)
-            if any(a < off + ln and off < b for a, b in taken):
-                continue
-            for j in range(i, end):
-                used[j] = True
-            new.append(MessageEntity(type="custom_emoji", offset=off, length=ln, custom_emoji_id=cid))
-    if not new:
-        return
-    entities = sorted(old + new, key=lambda e: (e.offset, -e.length))
-    try:
-        await bot.edit_message_text(
-            chat_id=message.chat.id, message_id=message.message_id, text=text,
-            entities=entities, parse_mode=None, business_connection_id=message.business_connection_id)
-    except Exception as e:
-        if "not modified" not in str(e).lower():
-            log.warning("pemoji edit: %s", e)
 
 
 @router.message(F.chat.type == "private", ~F.text.startswith("/"))
@@ -6049,15 +5838,6 @@ async def business_message_handler(message: Message, bot: Bot):
     # === СОХРАНЕНИЕ МЕДИА ПО ОТВЕТУ (в т.ч. одноразовых) ===
     if sender.id == owner_uid:
         await forward_replied_media(message, owner_uid, bot)
-
-    # === ПРЕМИУМ-ЭМОДЗИ ===
-    if sender.id == owner_uid and message.text:
-        nomute = await db_fetchone("SELECT 1 FROM nomute_chats WHERE chat_id=?", (message.chat.id,))
-        if not nomute:
-            try:
-                await pemoji_apply(message, owner_uid, bot)
-            except Exception:
-                log.exception("pemoji hook failed")
 
     # === ЛОГИКА АНТИ-МУТА ===
     if sender.id == owner_uid:
