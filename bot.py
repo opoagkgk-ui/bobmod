@@ -361,6 +361,16 @@ async def init_db():
             user_id INTEGER PRIMARY KEY, date TEXT NOT NULL,
             clicks INTEGER DEFAULT 0, total_clicks INTEGER DEFAULT 0
         )""",
+        """CREATE TABLE IF NOT EXISTS winter_activity (
+            user_id INTEGER PRIMARY KEY, score INTEGER NOT NULL DEFAULT 0
+        )""",
+        """CREATE TABLE IF NOT EXISTS winter_toys (
+            user_id INTEGER NOT NULL, spot TEXT NOT NULL, found_at TEXT,
+            PRIMARY KEY (user_id, spot)
+        )""",
+        """CREATE TABLE IF NOT EXISTS winter_meta (
+            key TEXT PRIMARY KEY, value TEXT
+        )""",
     ]
     for stmt in statements:
         try:
@@ -1156,6 +1166,8 @@ async def cb_check_sub(call: CallbackQuery):
 
 
 def main_menu():
+    if winter_decor_active():
+        return winter_main_menu()
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎰 Рулетка", callback_data="spin:start")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings")],
@@ -1257,6 +1269,7 @@ async def cmd_start(message: Message, command: Command):
 
 
     await message.answer(
+        winter_greeting_header() +
         f"👋 <b>Привет! Я {BOT_NAME}.</b>\n"
         f"Статус: {status}\n"
         f"{spin_msg}\n\n"
@@ -1956,9 +1969,9 @@ async def cb_main(call: CallbackQuery):
     if not await require_sub(call):
         return
     try:
-        await call.message.edit_text("<tg-emoji emoji-id='5444858026869679390'>🏠</tg-emoji> <b>Главное меню</b>", reply_markup=main_menu())
+        await call.message.edit_text("<tg-emoji emoji-id='5444858026869679390'>🏠</tg-emoji> <b>Главное меню</b>" + winter_menu_suffix(), reply_markup=main_menu())
     except TelegramBadRequest:
-        await call.message.answer("<tg-emoji emoji-id='5444858026869679390'>🏠</tg-emoji> <b>Главное меню</b>", reply_markup=main_menu())
+        await call.message.answer("<tg-emoji emoji-id='5444858026869679390'>🏠</tg-emoji> <b>Главное меню</b>" + winter_menu_suffix(), reply_markup=main_menu())
     await call.answer()
 
 
@@ -5906,6 +5919,363 @@ async def business_connection_handler(connection: BusinessConnection, bot: Bot):
 # ENTRY POINT
 # ============================================================
 
+# ============================================================
+# ❄️ ЗИМНЕЕ ОБНОВЛЕНИЕ
+# ============================================================
+import contextvars
+import hashlib
+
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.methods import SendMessage, EditMessageText
+
+MSK = ZoneInfo("Europe/Moscow")
+# Сезон: снежинки и игрушки. Владелец видит всё уже сейчас — для проверки.
+WINTER_START = datetime(2026, 12, 1, 0, 0, tzinfo=MSK)
+WINTER_END = datetime(2027, 1, 14, 0, 0, tzinfo=MSK)
+# Скрытый конкурс активности: итоги 31 декабря в 20:00 МСК.
+WINTER_CONTEST_END = datetime(2026, 12, 31, 20, 0, tzinfo=MSK)
+WINTER_CONTEST_PRIZE_DAYS = 80
+WINTER_ACTIVITY_MIN_INTERVAL = 2.0  # не больше 1 очка за 2 сек — защита от накрутки
+
+TOYS_TOTAL = 5
+TOYS_PRIZE_DAYS = 7
+TOY_EMOJIS = ["🔴", "🔵", "🟡", "🟣", "⭐", "🔔", "❄️", "🎀"]
+# Места, где может спрятаться игрушка. Каждому пользователю случайно достаются свои 5.
+TOY_SPOTS = [
+    "spin:start", "menu:settings", "menu:premium", "menu:ref", "ref:battle",
+    "menu:clicker", "menu:ai", "ai:menu", "ag:menu", "menu:help", "tz:open",
+    "menu:main", "cmd:start", "cmd:help", "cmd:settings", "cmd:ref", "cmd:promo",
+]
+WINTER_SALT = os.getenv("WINTER_SALT", "bobmod-winter-2026-☃")
+
+_winter_ctx = contextvars.ContextVar("winter_ctx", default=None)
+_activity_buffer: dict[int, int] = {}
+_activity_last: dict[int, float] = {}
+
+
+def winter_decor_active(user_id: int | None = None) -> bool:
+    now = datetime.now(MSK)
+    if user_id is not None and user_id == owner_id:
+        return now < WINTER_END
+    return WINTER_START <= now < WINTER_END
+
+
+def winter_contest_running() -> bool:
+    return WINTER_START <= datetime.now(MSK) < WINTER_CONTEST_END
+
+
+def winter_greeting_header() -> str:
+    if not winter_decor_active():
+        return ""
+    return (
+        "❄️ ❅ ❆ <b>Зима пришла в BobMod!</b> ❆ ❅ ❄️\n"
+        f"🎄 <i>По боту спрятаны {TOYS_TOTAL} ёлочных игрушек — найди все "
+        f"и получи Premium на {TOYS_PRIZE_DAYS} дней!</i>\n\n"
+    )
+
+
+def winter_menu_suffix() -> str:
+    return " ❄️" if winter_decor_active() else ""
+
+
+def winter_main_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❄️ 🎰 Рулетка ❄️", callback_data="spin:start")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
+         InlineKeyboardButton(text="💎 Premium", callback_data="menu:premium")],
+        [InlineKeyboardButton(text="🎁 Рефералка", callback_data="menu:ref"),
+         InlineKeyboardButton(text="⛄ Кликер", callback_data="menu:clicker")],
+        [InlineKeyboardButton(text="🤖 Bob AI", callback_data="menu:ai"),
+         InlineKeyboardButton(text="🎮 Игры с ИИ", callback_data="ag:menu")],
+        [InlineKeyboardButton(text="🎄 Мои игрушки", callback_data="toy:progress")],
+        [InlineKeyboardButton(text="📖 Возможности", callback_data="menu:help")],
+    ])
+
+
+# ---------- Игрушки ----------
+def user_toy_spots(user_id: int) -> list[str]:
+    seed = hashlib.sha256(f"{WINTER_SALT}:{user_id}".encode()).hexdigest()
+    return random.Random(seed).sample(TOY_SPOTS, TOYS_TOTAL)
+
+
+def toy_emoji(user_id: int, spot: str) -> str:
+    h = int(hashlib.sha256(f"{WINTER_SALT}:{user_id}:{spot}".encode()).hexdigest(), 16)
+    return TOY_EMOJIS[h % len(TOY_EMOJIS)]
+
+
+async def found_toys(user_id: int) -> set[str]:
+    rows = await db_fetchall("SELECT spot FROM winter_toys WHERE user_id=?", (user_id,))
+    return {str(r[0]) for r in rows or []}
+
+
+def _strip_toy_buttons(markup):
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return markup
+    rows = [r for r in markup.inline_keyboard
+            if not any((b.callback_data or "").startswith("toy:") and b.callback_data != "toy:progress"
+                       for b in r)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+class WinterToyInjector(BaseRequestMiddleware):
+    """Добавляет кнопку-игрушку к первому ответу бота на экране, где она спрятана."""
+
+    async def __call__(self, make_request, bot, method):
+        ctx = _winter_ctx.get()
+        if (ctx and not ctx["used"] and isinstance(method, (SendMessage, EditMessageText))
+                and str(getattr(method, "chat_id", "")) == str(ctx["uid"])):
+            ctx["used"] = True
+            try:
+                uid, spot = ctx["uid"], ctx["spot"]
+                if spot in user_toy_spots(uid) and spot not in await found_toys(uid):
+                    markup = method.reply_markup
+                    rows = list(markup.inline_keyboard) if isinstance(markup, InlineKeyboardMarkup) else []
+                    if markup is None or isinstance(markup, InlineKeyboardMarkup):
+                        btn = InlineKeyboardButton(text=f"{toy_emoji(uid, spot)} Игрушка",
+                                                   callback_data=f"toy:{spot}")
+                        rows.insert(0, [btn])
+                        method = method.model_copy(
+                            update={"reply_markup": InlineKeyboardMarkup(inline_keyboard=rows)})
+            except Exception:
+                log.exception("winter toy inject failed")
+        return await make_request(bot, method)
+
+
+def _spot_from_event(event) -> str | None:
+    if isinstance(event, CallbackQuery):
+        return event.data if event.data in TOY_SPOTS else None
+    if isinstance(event, Message) and event.chat.type == "private" and event.text:
+        cmd = event.text.split()[0].split("@")[0].lstrip("/")
+        if event.text.startswith("/") and f"cmd:{cmd}" in TOY_SPOTS:
+            return f"cmd:{cmd}"
+    return None
+
+
+def _count_activity(user_id: int):
+    if user_id == owner_id or not winter_contest_running():
+        return
+    now = time.monotonic()
+    if now - _activity_last.get(user_id, 0) < WINTER_ACTIVITY_MIN_INTERVAL:
+        return
+    _activity_last[user_id] = now
+    _activity_buffer[user_id] = _activity_buffer.get(user_id, 0) + 1
+
+
+async def winter_outer_middleware(handler, event, data):
+    user = getattr(event, "from_user", None)
+    if user and not user.is_bot:
+        is_command = isinstance(event, CallbackQuery) or (
+            isinstance(event, Message) and (
+                event.chat.type == "private"
+                or (event.text or "").lstrip().startswith(".")
+            )
+        )
+        if is_command:
+            _count_activity(user.id)
+        spot = _spot_from_event(event)
+        if spot and winter_decor_active(user.id):
+            _winter_ctx.set({"uid": user.id, "spot": spot, "used": False})
+    return await handler(event, data)
+
+
+async def winter_flush_activity():
+    if not _activity_buffer:
+        return
+    batch = dict(_activity_buffer)
+    _activity_buffer.clear()
+    for uid, pts in batch.items():
+        try:
+            await db_execute_strict(
+                "INSERT INTO winter_activity(user_id, score) VALUES(?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET score = score + excluded.score",
+                (uid, pts),
+            )
+        except Exception:
+            _activity_buffer[uid] = _activity_buffer.get(uid, 0) + pts
+            log.exception("winter activity flush failed")
+
+
+async def winter_flush_loop():
+    while True:
+        await asyncio.sleep(30)
+        await winter_flush_activity()
+
+
+def _user_label(first_name, username, uid) -> str:
+    if username:
+        return f"@{esc(username)}"
+    return esc(first_name or f"id{uid}")
+
+
+async def winter_top(limit=10):
+    return await db_fetchall(
+        "SELECT w.user_id, w.score, u.first_name, u.username FROM winter_activity w "
+        "LEFT JOIN users u ON u.user_id = w.user_id "
+        "WHERE COALESCE(u.is_banned, 0) = 0 AND w.user_id != ? "
+        "ORDER BY w.score DESC LIMIT ?",
+        (owner_id, limit),
+    )
+
+
+async def winter_finish_contest():
+    await winter_flush_activity()
+    claimed = await db_execute_strict(
+        "INSERT INTO winter_meta(key, value) VALUES('contest_done', ?) "
+        "ON CONFLICT(key) DO NOTHING RETURNING key",
+        (utcnow().isoformat(),),
+    )
+    if not claimed.rows:
+        return  # итоги уже подведены
+    top = await winter_top(1)
+    if not top:
+        await bot_ref.send_message(owner_id, "❄️ Зимний конкурс завершён, но участников не нашлось.")
+        return
+    uid, score, first_name, username = top[0]
+    label = _user_label(first_name, username, uid)
+    until = await grant_premium(uid, days=WINTER_CONTEST_PRIZE_DAYS)
+    await db_execute("INSERT OR REPLACE INTO winter_meta(key, value) VALUES('contest_winner', ?)", (str(uid),))
+
+    try:
+        await bot_ref.send_message(
+            uid,
+            "🎅 <b>Поздравляем!</b>\n\n"
+            "Весь декабрь мы тайно следили, кто пользуется BobMod активнее всех… "
+            "и это <b>ты</b>! ❄️\n\n"
+            f"🎁 Твой приз — <b>Premium на {WINTER_CONTEST_PRIZE_DAYS} дней</b>.\n"
+            f"Активен до: <b>{until.astimezone(MSK).strftime('%d.%m.%Y %H:%M')} МСК</b>\n\n"
+            "С наступающим Новым годом! 🎄"
+        )
+    except Exception:
+        log.warning("winter: не удалось поздравить победителя %s", uid)
+
+    announce = (
+        "❄️ <b>Тайный зимний конкурс BobMod завершён!</b>\n\n"
+        "Весь декабрь мы незаметно считали, кто пользуется ботом активнее всех. "
+        "Никто не знал о конкурсе — и тем честнее результат.\n\n"
+        f"🏆 Победитель: <b>{label}</b>\n"
+        f"🎁 Приз: <b>Premium на {WINTER_CONTEST_PRIZE_DAYS} дней</b>\n\n"
+        "Спасибо, что были с нами в этом году. С наступающим! 🎄"
+    )
+    try:
+        await bot_ref.send_message(f"@{CHANNEL_USERNAME}", announce)
+    except Exception:
+        log.warning("winter: не удалось опубликовать в канал")
+
+    users = await db_fetchall("SELECT user_id FROM users WHERE COALESCE(is_banned,0)=0")
+    sent = 0
+    for row in users or []:
+        if row[0] in (uid,):
+            continue
+        try:
+            await bot_ref.send_message(row[0], announce)
+            sent += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+
+    await bot_ref.send_message(
+        owner_id,
+        "🏆 <b>Итоги зимнего конкурса</b>\n\n"
+        f"Победитель: {label} (<code>{uid}</code>)\n"
+        f"Очков активности: <b>{score}</b>\n"
+        f"Выдан Premium до {until.astimezone(MSK).strftime('%d.%m.%Y %H:%M')} МСК\n"
+        f"Рассылка: {sent} из {len(users or [])}"
+    )
+
+
+async def winter_contest_loop():
+    while True:
+        try:
+            if datetime.now(MSK) >= WINTER_CONTEST_END:
+                done = await db_fetchone("SELECT 1 FROM winter_meta WHERE key='contest_done'")
+                if not done:
+                    await winter_finish_contest()
+                return
+        except Exception:
+            log.exception("winter contest loop error")
+        await asyncio.sleep(60)
+
+
+@router.callback_query(F.data == "toy:progress")
+async def cb_toy_progress(call: CallbackQuery):
+    uid = call.from_user.id
+    found = await found_toys(uid)
+    mine = user_toy_spots(uid)
+    line = " ".join(toy_emoji(uid, s) if s in found else "▫️" for s in mine)
+    text = f"🎄 <b>Ёлочные игрушки</b>\n\n{line}\n\nНайдено: <b>{len(found & set(mine))}/{TOYS_TOTAL}</b>\n\n"
+    if len(found & set(mine)) >= TOYS_TOTAL:
+        text += f"✅ Все игрушки собраны, Premium на {TOYS_PRIZE_DAYS} дней получен!"
+    else:
+        text += ("Игрушки спрятаны в разных разделах и командах бота — у каждого свои места. "
+                 f"Собери все {TOYS_TOTAL} и получи Premium на {TOYS_PRIZE_DAYS} дней!")
+    kb = InlineKeyboardMarkup(inline_keyboard=[back_button()])
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("toy:"))
+async def cb_toy_collect(call: CallbackQuery):
+    uid = call.from_user.id
+    spot = call.data[4:]
+    if not winter_decor_active(uid) or spot not in user_toy_spots(uid):
+        await call.answer("Эта игрушка не твоя 🙃", show_alert=True)
+        return
+    try:
+        res = await db_execute_strict(
+            "INSERT INTO winter_toys(user_id, spot, found_at) VALUES(?,?,?) "
+            "ON CONFLICT(user_id, spot) DO NOTHING RETURNING spot",
+            (uid, spot, utcnow().isoformat()),
+        )
+    except Exception:
+        await call.answer("⚠️ Ошибка, попробуй ещё раз", show_alert=True)
+        return
+    try:
+        await call.message.edit_reply_markup(reply_markup=_strip_toy_buttons(call.message.reply_markup))
+    except TelegramBadRequest:
+        pass
+    if not res.rows:
+        await call.answer("Эта игрушка уже в твоей коллекции 🎄")
+        return
+    count = len(await found_toys(uid) & set(user_toy_spots(uid)))
+    if count >= TOYS_TOTAL:
+        claimed = await db_execute_strict(
+            "INSERT INTO winter_meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO NOTHING RETURNING key",
+            (f"toys_reward:{uid}", utcnow().isoformat()),
+        )
+        if claimed.rows:
+            until = await grant_premium(uid, days=TOYS_PRIZE_DAYS)
+            await call.answer(
+                f"🎉 Все {TOYS_TOTAL} игрушек собраны!\nPremium на {TOYS_PRIZE_DAYS} дней "
+                f"активен до {until.astimezone(MSK).strftime('%d.%m.%Y')}", show_alert=True)
+            return
+    await call.answer(f"{toy_emoji(uid, spot)} Игрушка найдена! {count}/{TOYS_TOTAL}", show_alert=True)
+
+
+@router.message(Command("wintertop"))
+async def cmd_winter_top(message: Message):
+    if message.from_user.id != owner_id:
+        return
+    await winter_flush_activity()
+    top = await winter_top(10)
+    lines = [f"{i}. {_user_label(fn, un, u)} — <b>{sc}</b>" for i, (u, sc, fn, un) in enumerate(top or [], 1)]
+    await message.answer(
+        "🕵️ <b>Тайный зимний конкурс — топ-10</b>\n"
+        f"Итоги: {WINTER_CONTEST_END.strftime('%d.%m.%Y %H:%M')} МСК\n\n"
+        + ("\n".join(lines) or "Пока пусто")
+    )
+
+
+def setup_winter(bot: Bot):
+    bot.session.middleware(WinterToyInjector())
+    router.message.outer_middleware(winter_outer_middleware)
+    router.callback_query.outer_middleware(winter_outer_middleware)
+    router.business_message.outer_middleware(winter_outer_middleware)
+
+
 async def main():
     global bot_ref, db_client
 
@@ -5930,10 +6300,13 @@ async def main():
     bot_ref = Bot(api_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
+    setup_winter(bot_ref)
 
     asyncio.create_task(update_all_business_names())
     asyncio.create_task(weekly_publish_loop())
     asyncio.create_task(strike_reminder_loop())
+    asyncio.create_task(winter_flush_loop())
+    asyncio.create_task(winter_contest_loop())
 
     log.info("BobMod started. Owner: %s", owner_id)
     try:
