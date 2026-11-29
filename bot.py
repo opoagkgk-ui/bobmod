@@ -384,7 +384,8 @@ async def init_db():
         )""",
         """CREATE TABLE IF NOT EXISTS media_withdrawals (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, amount INTEGER NOT NULL,
-            phone TEXT, bank TEXT, status TEXT NOT NULL, created_at TEXT, done_at TEXT
+            phone TEXT, bank TEXT, status TEXT NOT NULL, created_at TEXT, done_at TEXT,
+            paid_amount INTEGER
         )""",
         """CREATE TABLE IF NOT EXISTS winter_meta (
             key TEXT PRIMARY KEY, value TEXT
@@ -409,6 +410,13 @@ async def init_db():
     except Exception:
         log.exception("Failed to migrate spin_cooldowns schema")
         raise
+
+    try:
+        cols = {str(r[1]) for r in await _db_fetchall_strict("PRAGMA table_info(media_withdrawals)")}
+        if "paid_amount" not in cols:
+            await _db_execute_raw("ALTER TABLE media_withdrawals ADD COLUMN paid_amount INTEGER")
+    except Exception:
+        log.exception("Failed to migrate media_withdrawals schema")
 
     log.info("Turso DB initialized successfully")
 
@@ -2108,6 +2116,7 @@ MEDIA_REF_RUB = 2             # ₽ на медиа-баланс за пригл
 MEDIA_PROMO_PERCENT = 20      # скидка по личному промокоду медиа
 MEDIA_MIN_WITHDRAW = 100      # минимальная сумма вывода, ₽
 MEDIA_PAYOUT_DAYS = 7
+MEDIA_LATE_BONUS = 20          # % надбавки, если выплата просрочена
 MEDIA_MIN_SUBS = {"tg": 50, "tiktok": 200, "youtube": 100}
 MEDIA_PLATFORMS = {"tg": "Telegram-канал", "tiktok": "TikTok", "youtube": "YouTube"}
 MEDIA_REF_RE = re.compile(r"^[a-z0-9_]{3,32}$")
@@ -2134,6 +2143,10 @@ MEDIA_RULES = (
     "• Выплаты производятся <b>только по номеру телефона</b> (СБП) на банк, привязанный к номеру. "
     "Медиа сам отвечает за правильность номера и банка.\n"
     f"• Срок выплаты — до <b>{MEDIA_PAYOUT_DAYS} дней</b> с момента заявки.\n"
+    f"• Если администрация не выплатит деньги в этот срок, она обязуется выплатить сумму, "
+    f"увеличенную на <b>{MEDIA_LATE_BONUS}%</b> (например, заявка на 200 ₽ → выплата 240 ₽). "
+    "Надбавка не начисляется, если задержка произошла из-за неверного номера или банка, "
+    "указанных медиа.\n"
     "• Медиа самостоятельно уплачивает налоги с полученного дохода, если это требуется по закону.\n\n"
     "<b>4. Запрещено</b>\n"
     "• Накрутка переходов и подписок, боты, фейковые и собственные дополнительные аккаунты.\n"
@@ -2437,6 +2450,54 @@ async def cb_media_wconfirm(call: CallbackQuery):
 
 
 # ---------- Владелец ----------
+def media_due(amount: int, created_at: str) -> tuple[int, bool]:
+    """Сумма к выплате с учётом просрочки: (сумма, просрочено)."""
+    try:
+        late = utcnow() > datetime.fromisoformat(created_at) + timedelta(days=MEDIA_PAYOUT_DAYS)
+    except Exception:
+        late = False
+    return (amount + (amount * MEDIA_LATE_BONUS + 99) // 100, True) if late else (amount, False)
+
+
+async def media_overdue_loop():
+    """Предупреждает владельца за сутки до срока и сообщает о просрочке."""
+    await asyncio.sleep(90)
+    while True:
+        try:
+            rows = await db_fetchall(
+                "SELECT id, user_id, amount, phone, bank, created_at FROM media_withdrawals WHERE status='pending'")
+            for wid, uid, amount, phone, bank, created in rows or []:
+                deadline = datetime.fromisoformat(created) + timedelta(days=MEDIA_PAYOUT_DAYS)
+                left = (deadline - utcnow()).total_seconds()
+                stage = "late" if left < 0 else ("soon" if left < 86400 else None)
+                if not stage:
+                    continue
+                claimed = await db_execute_strict(
+                    "INSERT INTO winter_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING RETURNING key",
+                    (f"media_{stage}:{wid}", utcnow().isoformat()))
+                if not claimed.rows:
+                    continue
+                if stage == "soon":
+                    await bot_ref.send_message(
+                        owner_id, f"⏰ <b>Вывод #{wid}</b>: до срока меньше суток!\n"
+                        f"<code>{uid}</code> · {amount} ₽ · <code>{phone}</code> · {esc(bank)}\n"
+                        f"После срока придётся выплатить {media_due(amount, '2000-01-01T00:00:00+00:00')[0]} ₽.")
+                else:
+                    due = media_due(amount, created)[0]
+                    await bot_ref.send_message(
+                        owner_id, f"🔴 <b>Вывод #{wid} просрочен</b>\nТеперь к выплате <b>{due} ₽</b> "
+                        f"(+{MEDIA_LATE_BONUS}%).\n<code>{uid}</code> · <code>{phone}</code> · {esc(bank)}")
+                    try:
+                        await bot_ref.send_message(
+                            uid, f"⏳ Мы задержали выплату по заявке на {amount} ₽ — извини!\n"
+                            f"По условиям программы ты получишь <b>{due} ₽</b> (+{MEDIA_LATE_BONUS}%).")
+                    except Exception:
+                        pass
+        except Exception:
+            log.exception("media overdue loop")
+        await asyncio.sleep(1800)
+
+
 @router.callback_query(F.data.startswith("madm:"))
 async def cb_media_admin(call: CallbackQuery):
     if call.from_user.id != owner_id:
@@ -2467,16 +2528,20 @@ async def cb_media_admin(call: CallbackQuery):
         except Exception:
             pass
     elif action in ("paid", "wno"):
-        row = await db_fetchone("SELECT user_id, amount, status FROM media_withdrawals WHERE id=?", (arg,))
+        row = await db_fetchone(
+            "SELECT user_id, amount, status, created_at FROM media_withdrawals WHERE id=?", (arg,))
         if not row or row[2] != "pending":
             await call.answer("Заявка уже обработана", show_alert=True)
             return
-        uid, amount, _ = row
+        uid, amount, _, created = row
         if action == "paid":
-            await db_execute_strict("UPDATE media_withdrawals SET status='paid', done_at=? WHERE id=?",
-                                    (utcnow().isoformat(), arg))
-            await call.message.edit_text(call.message.html_text + "\n\n✅ <b>Выплачено</b>")
-            note = f"✅ Выплата <b>{amount} ₽</b> отправлена! Проверь банк."
+            due, late = media_due(amount, created)
+            await db_execute_strict("UPDATE media_withdrawals SET status='paid', done_at=?, paid_amount=? WHERE id=?",
+                                    (utcnow().isoformat(), due, arg))
+            await call.message.edit_text(call.message.html_text + f"\n\n✅ <b>Выплачено {due} ₽</b>"
+                                         + (f" (с надбавкой {MEDIA_LATE_BONUS}% за просрочку)" if late else ""))
+            note = (f"✅ Выплата <b>{due} ₽</b> отправлена! Проверь банк."
+                    + (f"\n<i>Включая +{MEDIA_LATE_BONUS}% за задержку.</i>" if late else ""))
         else:
             await db_execute_strict("UPDATE media_withdrawals SET status='rejected', done_at=? WHERE id=?",
                                     (utcnow().isoformat(), arg))
@@ -2592,14 +2657,16 @@ async def cmd_media_admin(message: Message):
     rows = await db_fetchall(
         "SELECT m.user_id, m.ref_name, m.promo_code, m.balance, m.refs, m.sales, m.earned, u.first_name, u.username "
         "FROM media m LEFT JOIN users u ON u.user_id=m.user_id WHERE m.status='approved' ORDER BY m.earned DESC")
-    pend = await db_fetchall("SELECT id, user_id, amount FROM media_withdrawals WHERE status='pending'")
+    pend = [(i, u, media_due(a, c)[0], media_due(a, c)[1]) for i, u, a, c in await db_fetchall(
+        "SELECT id, user_id, amount, created_at FROM media_withdrawals WHERE status='pending'") or []]
     lines = [f"• {_user_label(fn, un, u)} <code>{u}</code> — 🔗{r} 🎟{esc(p)}\n"
              f"   💰{b}₽ · 👥{rf} · 🛒{s} · всего {e}₽"
              for u, r, p, b, rf, s, e, fn, un in rows or []]
     await message.answer(
         "📣 <b>Медиа</b>\n\n" + ("\n".join(lines) or "Пока никого") +
         f"\n\n💸 Ожидают выплаты: <b>{len(pend or [])}</b>"
-        + "".join(f"\n  #{i} · <code>{u}</code> · {a} ₽" for i, u, a in pend or []) +
+        + "".join(f"\n  #{i} · <code>{u}</code> · {a} ₽" + (" 🔴 просрочено" if late else "")
+                  for i, u, a, late in pend) +
         "\n\n/mediarevoke ID — снять статус (баланс остаётся)\n/mediazero ID — обнулить баланс за нарушение")
 
 
@@ -7269,6 +7336,7 @@ async def main():
     asyncio.create_task(strike_reminder_loop())
     asyncio.create_task(winter_flush_loop())
     asyncio.create_task(spy_loop())
+    asyncio.create_task(media_overdue_loop())
     asyncio.create_task(winter_contest_loop())
 
     log.info("BobMod started. Owner: %s", owner_id)
