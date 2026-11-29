@@ -383,7 +383,8 @@ async def init_db():
             subs INTEGER, about TEXT, agreed_at TEXT, created_at TEXT, approved_at TEXT,
             promo_code TEXT, ref_name TEXT UNIQUE,
             balance INTEGER NOT NULL DEFAULT 0, refs INTEGER NOT NULL DEFAULT 0,
-            sales INTEGER NOT NULL DEFAULT 0, earned INTEGER NOT NULL DEFAULT 0
+            sales INTEGER NOT NULL DEFAULT 0, earned INTEGER NOT NULL DEFAULT 0,
+            tier TEXT DEFAULT 'bronze', ad_file_id TEXT, ad_kind TEXT
         )""",
         """CREATE TABLE IF NOT EXISTS media_withdrawals (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, amount INTEGER NOT NULL,
@@ -418,6 +419,10 @@ async def init_db():
         cols = {str(r[1]) for r in await _db_fetchall_strict("PRAGMA table_info(media_withdrawals)")}
         if "paid_amount" not in cols:
             await _db_execute_raw("ALTER TABLE media_withdrawals ADD COLUMN paid_amount INTEGER")
+        mcols = {str(r[1]) for r in await _db_fetchall_strict("PRAGMA table_info(media)")}
+        for col, ddl in (("tier", "TEXT DEFAULT 'bronze'"), ("ad_file_id", "TEXT"), ("ad_kind", "TEXT")):
+            if col not in mcols:
+                await _db_execute_raw(f"ALTER TABLE media ADD COLUMN {col} {ddl}")
     except Exception:
         log.exception("Failed to migrate media_withdrawals schema")
 
@@ -2077,7 +2082,8 @@ async def cmd_cancel(message: Message):
     user = message.from_user
     if not user:
         return
-    if media_flow.pop(user.id, None) or (user.id == owner_id and media_admin.pop(owner_id, None)):
+    if media_flow.pop(user.id, None) or (user.id == owner_id and (
+            media_admin.pop(owner_id, None) or media_ad_wait.pop(owner_id, None))):
         await message.answer("❌ Отменено.")
         return
     if user.id in ai_games:
@@ -2108,7 +2114,12 @@ async def strike_sticker_entry(message: Message):
 # ============================================================
 MEDIA_REF_HOURS = 24          # Premium медиа за приглашённого (вместо обычных REF_BONUS_HOURS)
 MEDIA_REF_RUB = 2             # ₽ на медиа-баланс за приглашённого
-MEDIA_PROMO_PERCENT = 20      # скидка по личному промокоду медиа
+MEDIA_PROMO_PERCENT = 20      # скидка по личному промокоду медиа (бронза)
+MEDIA_TIERS = {
+    "bronze": {"name": "🥉 Бронза", "rub": 2, "hours": 24, "promo": 20, "ad": False},
+    "silver": {"name": "🥈 Серебро", "rub": 5, "hours": 24, "promo": 25, "ad": True},
+    "gold":   {"name": "🥇 Золото", "rub": 7, "hours": 24, "promo": 30, "ad": True},
+}
 MEDIA_MIN_WITHDRAW = 100      # минимальная сумма вывода, ₽
 MEDIA_PAYOUT_DAYS = 7
 MEDIA_LATE_BONUS = 20          # % надбавки, если выплата просрочена
@@ -2129,10 +2140,15 @@ MEDIA_RULES = (
     f"• YouTube от {MEDIA_MIN_SUBS['youtube']} подписчиков.\n"
     "Каждая заявка проверяется вручную. Администрация вправе отказать без объяснения причин.\n\n"
     "<b>2. Что получает медиа</b>\n"
-    f"• Личную реферальную ссылку: за каждого нового пользователя, который перешёл по ней "
-    f"и подписался на канал бота, — <b>{MEDIA_REF_HOURS} ч Premium</b> и <b>{MEDIA_REF_RUB} ₽</b> на медиа-баланс.\n"
-    f"• Личный промокод на скидку <b>{MEDIA_PROMO_PERCENT}%</b> на Premium. С каждой покупки по промокоду "
-    f"разница в цене зачисляется на медиа-баланс.\n\n"
+    "• Личную реферальную ссылку: награда за каждого нового пользователя, который перешёл по ней "
+    "и подписался на канал бота.\n"
+    "• Личный промокод на скидку на Premium. С каждой покупки по промокоду "
+    "разница в цене зачисляется на медиа-баланс.\n"
+    "• Размер наград зависит от уровня. Все новые медиа начинают с бронзы, "
+    "уровень повышает администрация:\n"
+    + "".join(f"  {t['name']} — {t['hours']} ч Premium и {t['rub']} ₽ за приглашённого, промокод −{t['promo']}%"
+              + (", рекламная вставка для роликов" if t["ad"] else "") + "\n" for t in MEDIA_TIERS.values())
+    + "\n"
     "<b>3. Выплаты</b>\n"
     f"• Вывод доступен от <b>{MEDIA_MIN_WITHDRAW} ₽</b>.\n"
     "• Выплаты производятся <b>только по номеру телефона</b> (СБП) на банк, привязанный к номеру. "
@@ -2160,6 +2176,13 @@ async def media_get(user_id: int):
     return await db_fetchone(
         "SELECT status, platform, link, subs, about, promo_code, ref_name, balance, refs, sales, earned "
         "FROM media WHERE user_id=?", (user_id,))
+
+
+async def media_tier(user_id: int) -> tuple[str, dict, str | None]:
+    """(код уровня, параметры, file_id рекламной вставки)."""
+    row = await db_fetchone("SELECT tier, ad_file_id FROM media WHERE user_id=?", (user_id,))
+    code = row[0] if row and row[0] in MEDIA_TIERS else "bronze"
+    return code, MEDIA_TIERS[code], (row[1] if row else None)
 
 
 async def media_by_ref(name: str):
@@ -2192,18 +2215,25 @@ async def render_media(target, user_id: int, edit=True):
             rows.append([InlineKeyboardButton(text=f"💸 Вывести {balance} ₽", callback_data="media:withdraw")])
     elif m and m[0] == "approved":
         status, platform, link, subs, about, promo, ref, balance, refs, sales, earned = m
+        tier_code, tier, ad_file = await media_tier(user_id)
         ref_link = f"https://t.me/{BOT_USERNAME}?start={ref}"
         pending = await db_fetchone(
             "SELECT amount FROM media_withdrawals WHERE user_id=? AND status='pending'", (user_id,))
         text = (
             "📣 <b>Медиа-кабинет</b>\n─────────────\n"
+            f"🏅 Уровень: <b>{tier['name']}</b>\n"
             f"💰 Баланс: <b>{balance} ₽</b>\n"
             f"📈 Заработано всего: <b>{earned} ₽</b>\n\n"
-            f"👥 Приглашено: <b>{refs}</b>  (+{MEDIA_REF_HOURS} ч и +{MEDIA_REF_RUB} ₽ за каждого)\n"
+            f"👥 Приглашено: <b>{refs}</b>  (+{tier['hours']} ч и +{tier['rub']} ₽ за каждого)\n"
             f"🛒 Покупок по промокоду: <b>{sales}</b>\n\n"
             f"🔗 Ссылка: <code>{ref_link}</code>\n"
-            f"🎟 Промокод: <code>{esc(promo)}</code>  (−{MEDIA_PROMO_PERCENT}% на Premium)\n"
+            f"🎟 Промокод: <code>{esc(promo)}</code>  (−{tier['promo']}% на Premium)\n"
         )
+        if tier["ad"]:
+            if ad_file:
+                rows.append([InlineKeyboardButton(text="🎬 Моя рекламная вставка", callback_data="media:ad")])
+            else:
+                text += "\n🎬 <i>Рекламная вставка готовится — пришлём её сюда.</i>\n"
         if pending:
             text += f"\n⏳ Заявка на вывод <b>{pending[0]} ₽</b> в обработке (до {MEDIA_PAYOUT_DAYS} дней)"
         elif balance >= MEDIA_MIN_WITHDRAW:
@@ -2216,8 +2246,9 @@ async def render_media(target, user_id: int, edit=True):
         text = (
             "📣 <b>Медиа-программа BobMod</b>\n─────────────\n"
             "Ведёшь канал, TikTok или YouTube? Рассказывай о BobMod и зарабатывай:\n\n"
-            f"🔗 Личная ссылка — <b>{MEDIA_REF_HOURS} ч Premium + {MEDIA_REF_RUB} ₽</b> за каждого нового пользователя\n"
-            f"🎟 Личный промокод −{MEDIA_PROMO_PERCENT}% — деньги с каждой покупки тебе на баланс\n"
+            f"🔗 Личная ссылка — <b>{MEDIA_REF_HOURS} ч Premium + от {MEDIA_REF_RUB} ₽</b> за каждого нового пользователя\n"
+            f"🎟 Личный промокод от −{MEDIA_PROMO_PERCENT}% — деньги с каждой покупки тебе на баланс\n"
+            "🏅 Уровни 🥉 → 🥈 → 🥇: больше награды и рекламная вставка для роликов\n"
             f"💸 Вывод от {MEDIA_MIN_WITHDRAW} ₽ по номеру телефона\n\n"
             f"Требования: TG от {MEDIA_MIN_SUBS['tg']}, TikTok от {MEDIA_MIN_SUBS['tiktok']} "
             f"или YouTube от {MEDIA_MIN_SUBS['youtube']} подписчиков."
@@ -2589,7 +2620,7 @@ async def media_admin_input(message: Message):
             flow["step"] = "promo"
             return
         await db_execute_strict(
-            "UPDATE media SET status='approved', promo_code=?, ref_name=?, approved_at=? WHERE user_id=?",
+            "UPDATE media SET status='approved', promo_code=?, ref_name=?, approved_at=?, tier='bronze' WHERE user_id=?",
             (flow["promo"], name, utcnow().isoformat(), target))
         media_admin.pop(owner_id, None)
         link = f"https://t.me/{BOT_USERNAME}?start={name}"
@@ -2627,13 +2658,14 @@ async def reward_referral(new_user_id: int, referrer_id: int):
     """Награда пригласившему: обычный пользователь или медиа."""
     media = await media_get(referrer_id)
     is_media = bool(media and media[0] == "approved")
-    hours = MEDIA_REF_HOURS if is_media else REF_BONUS_HOURS
+    tier = (await media_tier(referrer_id))[1] if is_media else None
+    hours = tier["hours"] if is_media else REF_BONUS_HOURS
     until = await grant_premium(referrer_id, hours=hours)
     await mark_referral_rewarded(new_user_id)
     extra = ""
     if is_media:
-        await media_credit(referrer_id, MEDIA_REF_RUB, "ref")
-        extra = f"\n💰 <b>+{MEDIA_REF_RUB} ₽</b> на медиа-баланс"
+        await media_credit(referrer_id, tier["rub"], "ref")
+        extra = f"\n💰 <b>+{tier['rub']} ₽</b> на медиа-баланс"
     log.info("Referral: %s → %s (+%dh%s)", new_user_id, referrer_id, hours, " media" if is_media else "")
     try:
         await bot_ref.send_message(
@@ -2662,7 +2694,121 @@ async def cmd_media_admin(message: Message):
         f"\n\n💸 Ожидают выплаты: <b>{len(pend or [])}</b>"
         + "".join(f"\n  #{i} · <code>{u}</code> · {a} ₽" + (" 🔴 просрочено" if late else "")
                   for i, u, a, late in pend) +
-        "\n\n/mediarevoke ID — снять статус (баланс остаётся)\n/mediazero ID — обнулить баланс за нарушение")
+        "\n\n🏅 Уровень и рекламная вставка — кнопки ниже"
+        "\n/mediarevoke ID — снять статус (баланс остаётся)\n/mediazero ID — обнулить баланс за нарушение",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"{MEDIA_TIERS.get(t, MEDIA_TIERS['bronze'])['name'][:2]} "
+                                       f"{(un and '@' + un) or fn or u}", callback_data=f"mtier:{u}")]
+            for u, t, fn, un in (await db_fetchall(
+                "SELECT m.user_id, m.tier, u.first_name, u.username FROM media m LEFT JOIN users u "
+                "ON u.user_id=m.user_id WHERE m.status='approved' ORDER BY m.earned DESC LIMIT 40") or [])
+        ]) if rows else None)
+
+
+media_ad_wait: dict[int, int] = {}   # владелец → user_id медиа, которому ждём ролик
+
+
+async def media_admin_card(target, uid: int, edit=True):
+    tier_code, tier, ad_file = await media_tier(uid)
+    u = await db_fetchone("SELECT first_name, username FROM users WHERE user_id=?", (uid,))
+    name = _user_label(u[0] if u else None, u[1] if u else None, uid)
+    text = (f"🏅 <b>Медиа {name}</b> (<code>{uid}</code>)\n\n"
+            f"Уровень: <b>{tier['name']}</b>\n"
+            f"Награда: {tier['hours']} ч + {tier['rub']} ₽ · промокод −{tier['promo']}%\n"
+            f"Рекламная вставка: {'✅ загружена' if ad_file else ('❌ нет' if tier['ad'] else '— не положена')}")
+    rows = [[InlineKeyboardButton(text=("✅ " if c == tier_code else "") + t["name"], callback_data=f"mset:{uid}:{c}")
+             for c, t in MEDIA_TIERS.items()]]
+    rows.append([InlineKeyboardButton(text="🎬 Загрузить вставку", callback_data=f"mad:{uid}")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    if edit:
+        try:
+            await target.edit_text(text, reply_markup=kb)
+            return
+        except TelegramBadRequest:
+            pass
+    await target.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith(("mtier:", "mset:", "mad:")))
+async def cb_media_tier(call: CallbackQuery):
+    if call.from_user.id != owner_id:
+        await call.answer()
+        return
+    parts = call.data.split(":")
+    uid = int(parts[1])
+    m = await media_get(uid)
+    if not m or m[0] != "approved":
+        await call.answer("Медиа не найден или не активен", show_alert=True)
+        return
+    if parts[0] == "mtier":
+        await media_admin_card(call.message, uid, edit=False)
+    elif parts[0] == "mset":
+        new = parts[2]
+        old, _, _ = await media_tier(uid)
+        if new not in MEDIA_TIERS or new == old:
+            await call.answer()
+            return
+        t = MEDIA_TIERS[new]
+        await db_execute_strict("UPDATE media SET tier=? WHERE user_id=?", (new, uid))
+        if m[5]:
+            await db_execute_strict("UPDATE promo_codes SET value=? WHERE code=?", (t["promo"], m[5]))
+        await media_admin_card(call.message, uid)
+        up = list(MEDIA_TIERS).index(new) > list(MEDIA_TIERS).index(old)
+        try:
+            await bot_ref.send_message(
+                uid,
+                (f"🎉 <b>Твой уровень повышен: {t['name']}!</b>\n\n" if up else f"ℹ️ Твой уровень медиа: <b>{t['name']}</b>\n\n")
+                + f"• {t['hours']} ч Premium и <b>{t['rub']} ₽</b> за каждого приглашённого\n"
+                f"• Промокод <code>{esc(m[5] or '')}</code> теперь даёт <b>−{t['promo']}%</b>\n"
+                + ("• 🎬 Личная рекламная вставка для роликов — скоро пришлём\n" if t["ad"] else ""),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="📣 Открыть кабинет", callback_data="menu:media")]]))
+        except Exception:
+            pass
+    else:
+        media_ad_wait[owner_id] = uid
+        await call.message.answer(f"🎬 Пришли видео рекламной вставки для <code>{uid}</code>.\n<i>Отмена: /cancel</i>")
+    await call.answer()
+
+
+@router.message(F.chat.type == "private", F.video | F.animation | F.document,
+                F.func(lambda m: m.from_user and m.from_user.id == owner_id and owner_id in media_ad_wait))
+async def media_ad_upload(message: Message):
+    uid = media_ad_wait.pop(owner_id)
+    media = message.video or message.animation or message.document
+    await db_execute_strict("UPDATE media SET ad_file_id=?, ad_kind=? WHERE user_id=?",
+                            (media.file_id, "video" if message.video else ("animation" if message.animation else "document"), uid))
+    await message.answer(f"✅ Вставка сохранена для <code>{uid}</code> и отправлена медиа.")
+    try:
+        await send_media_ad(uid, "🎬 <b>Твоя личная рекламная вставка готова!</b>\nВставляй её в свои ролики. "
+                                 "Она всегда доступна в кабинете → 🎬 Моя рекламная вставка.")
+    except Exception:
+        log.warning("media ad send failed for %s", uid)
+
+
+async def send_media_ad(uid: int, caption: str):
+    row = await db_fetchone("SELECT ad_file_id, ad_kind FROM media WHERE user_id=?", (uid,))
+    if not row or not row[0]:
+        return False
+    fid, kind = row
+    if kind == "video":
+        await bot_ref.send_video(uid, fid, caption=caption)
+    elif kind == "animation":
+        await bot_ref.send_animation(uid, fid, caption=caption)
+    else:
+        await bot_ref.send_document(uid, fid, caption=caption)
+    return True
+
+
+@router.callback_query(F.data == "media:ad")
+async def cb_media_ad(call: CallbackQuery):
+    uid = call.from_user.id
+    m = await media_get(uid)
+    _, tier, _ = await media_tier(uid)
+    if not m or m[0] != "approved" or not tier["ad"] or not await send_media_ad(uid, "🎬 Твоя рекламная вставка"):
+        await call.answer("Вставка недоступна", show_alert=True)
+        return
+    await call.answer()
 
 
 @router.message(Command("mediarevoke", "mediazero"))
