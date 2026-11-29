@@ -63,6 +63,9 @@ FREE_DAILY_LIMIT = 5
 PREMIUM_DAILY_LIMIT = 25
 PREMIUM_PRICE_STARS = 50
 PREMIUM_DAYS = 30
+# Тарифы: дни → цена в звёздах (фиксированные)
+PREMIUM_PLANS = {7: 15, 15: 25, 30: 50, 90: 150}
+PREMIUM_MIN_PRICE = min(PREMIUM_PLANS.values())
 AI_COOLDOWN_FREE = 10
 AI_COOLDOWN_PREMIUM = 5
 DOWNLOAD_MAX_MB = 45
@@ -1557,12 +1560,7 @@ async def cb_premium(call: CallbackQuery):
     user_id = call.from_user.id
     premium = await is_premium(user_id)
     pend = await get_pending_discount(user_id)
-    price = discounted_price(PREMIUM_PRICE_STARS, pend[1]) if pend else PREMIUM_PRICE_STARS
-    if pend:
-        price_line = (f"Цена: <s>{PREMIUM_PRICE_STARS}</s> <b>{price} ⭐</b> на {PREMIUM_DAYS} дней\n"
-                      f"🎟 Промокод <code>{esc(pend[0])}</code>: скидка {pend[1]}%")
-    else:
-        price_line = f"Цена: <b>{PREMIUM_PRICE_STARS} ⭐</b> на {PREMIUM_DAYS} дней"
+    price_line = plans_text(pend)
 
     if not premium:
         text = (
@@ -1576,9 +1574,7 @@ async def cb_premium(call: CallbackQuery):
             "• 🎙 <b>Расшифровка голосовых</b> (<code>.stt</code>)\n\n"
             f"{price_line}"
         )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"⭐ Купить Premium ({price}⭐)",
-                                  callback_data="buy_premium")],
+        kb = InlineKeyboardMarkup(inline_keyboard=plans_rows(pend) + [
             [InlineKeyboardButton(text="🎟 Промокод", callback_data="promo:enter")],
             back_button(),
         ])
@@ -1594,12 +1590,11 @@ async def cb_premium(call: CallbackQuery):
             "• Без водяного знака\n"
             "• Иммунитет от <code>.mute</code>\n"
             "• <tg-emoji emoji-id='5445223416917422632'>🤖</tg-emoji> <b>Настройка ИИ под себя</b>\n"
-            "• 🎙 <b>Расшифровка голосовых</b> (<code>.stt</code>)"
+            "• 🎙 <b>Расшифровка голосовых</b> (<code>.stt</code>)\n\n"
+            "Продлить:\n" + price_line
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🤖 Настройка ИИ", callback_data="ai:menu")],
-            [InlineKeyboardButton(text=f"⭐ Продлить Premium ({price}⭐)",
-                                  callback_data="buy_premium")],
+            [InlineKeyboardButton(text="🤖 Настройка ИИ", callback_data="ai:menu")]] + plans_rows(pend) + [
             [InlineKeyboardButton(text="🎟 Промокод", callback_data="promo:enter")],
             back_button(),
         ])
@@ -1967,11 +1962,11 @@ async def cb_ai_menu(call: CallbackQuery):
         f"<code>{bar}</code>\n"
         f"⏱ Задержка между запросами: <b>{cooldown} сек</b>\n\n"
         f"<tg-emoji emoji-id='5445223416917422632'>💎</tg-emoji> Premium: <b>{PREMIUM_DAILY_LIMIT} запросов в день</b>\n"
-        f"Цена: <b>{PREMIUM_PRICE_STARS} ⭐</b> на {PREMIUM_DAYS} дней\n\n"
+        f"Цена: <b>от {PREMIUM_MIN_PRICE} ⭐</b> (7, 15, 30 или 90 дней)\n\n"
         f"Использование: <code>.ai вопрос</code> в бизнес-чате"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"⭐ Купить Premium ({PREMIUM_PRICE_STARS}⭐)",
+        [InlineKeyboardButton(text=f"⭐ Купить Premium (от {PREMIUM_MIN_PRICE}⭐)",
                               callback_data="buy_premium")],
         back_button(),
     ])
@@ -2612,13 +2607,13 @@ async def media_admin_input(message: Message):
             pass
 
 
-async def media_on_purchase(buyer_id: int, promo_code: str, paid: int):
+async def media_on_purchase(buyer_id: int, promo_code: str, paid: int, days: int = PREMIUM_DAYS):
     """Начисление медиа за покупку по его промокоду."""
     row = await db_fetchone("SELECT user_id FROM media WHERE promo_code=? AND status='approved'", (promo_code,))
     if not row or row[0] == buyer_id:
         return
     media_id = row[0]
-    rub = max(0, PREMIUM_PRICE_STARS - paid)
+    rub = max(0, PREMIUM_PLANS.get(days, PREMIUM_PRICE_STARS) - paid)
     if not rub:
         return
     await media_credit(media_id, rub, "sale")
@@ -2841,23 +2836,64 @@ async def cb_tz_manual(call: CallbackQuery):
 # PAYMENTS
 # ============================================================
 
+def _days_word(d):
+    return "дней" if d % 10 in (0, 5, 6, 7, 8, 9) or 11 <= d % 100 <= 14 else ("день" if d % 10 == 1 else "дня")
+
+
+def plans_text(pend=None, header=True):
+    lines = []
+    for d, base in PREMIUM_PLANS.items():
+        if pend:
+            lines.append(f"• {d} {_days_word(d)} — <s>{base}</s> <b>{discounted_price(base, pend[1])} ⭐</b>")
+        else:
+            lines.append(f"• {d} {_days_word(d)} — <b>{base} ⭐</b>")
+    out = ("Тарифы:\n" if header else "") + "\n".join(lines)
+    if pend and header:
+        out += f"\n🎟 Промокод <code>{esc(pend[0])}</code>: скидка {pend[1]}%"
+    return out
+
+
+def plans_rows(pend=None):
+    btns = [InlineKeyboardButton(
+        text=f"⭐ {d} {_days_word(d)} · {discounted_price(b, pend[1]) if pend else b}⭐",
+        callback_data=f"buyp:{d}") for d, b in PREMIUM_PLANS.items()]
+    return [btns[i:i + 2] for i in range(0, len(btns), 2)]
+
+
 @router.callback_query(F.data == "buy_premium")
 async def cb_buy_premium(call: CallbackQuery, bot: Bot):
     if not await require_sub(call):
         return
     pend = await get_pending_discount(call.from_user.id)
-    price = discounted_price(PREMIUM_PRICE_STARS, pend[1]) if pend else PREMIUM_PRICE_STARS
-    payload = f"premium_30d:{pend[0]}" if pend else "premium_30d"
+    await call.message.answer(
+        "💎 <b>Выбери тариф Premium</b>\n\n" + plans_text(pend),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=plans_rows(pend)))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("buyp:"))
+async def cb_buy_plan(call: CallbackQuery, bot: Bot):
+    if not await require_sub(call):
+        return
+    try:
+        days = int(call.data.split(":")[1])
+        base = PREMIUM_PLANS[days]
+    except (ValueError, KeyError):
+        await call.answer("Тариф не найден", show_alert=True)
+        return
+    pend = await get_pending_discount(call.from_user.id)
+    price = discounted_price(base, pend[1]) if pend else base
+    payload = f"premium_{days}d:{pend[0]}" if pend else f"premium_{days}d"
     try:
         await bot.send_invoice(
             chat_id=call.from_user.id,
             title="Bob AI Premium",
-            description=(f"{PREMIUM_DAILY_LIMIT} запросов в день на {PREMIUM_DAYS} дней"
+            description=(f"{PREMIUM_DAILY_LIMIT} запросов в день на {days} {_days_word(days)}"
                          + (f" · скидка {pend[1]}%" if pend else "")),
             payload=payload,
             provider_token="",
             currency="XTR",
-            prices=[LabeledPrice(label=f"Premium на {PREMIUM_DAYS} дней",
+            prices=[LabeledPrice(label=f"Premium на {days} {_days_word(days)}",
                                  amount=price)],
         )
     except Exception as e:
@@ -2875,11 +2911,13 @@ async def payment_ok(message: Message):
     user_id = message.from_user.id
     p = message.successful_payment
     base_payload, _, promo_code = (p.invoice_payload or "").partition(":")
-    if base_payload == "premium_30d":
-        until = await grant_premium(user_id, days=PREMIUM_DAYS)
+    m_plan = re.fullmatch(r"premium_(\d+)d", base_payload)
+    plan_days = int(m_plan.group(1)) if m_plan and int(m_plan.group(1)) in PREMIUM_PLANS else None
+    if plan_days:
+        until = await grant_premium(user_id, days=plan_days)
         await db_execute(
             "INSERT INTO payments_log(user_id, stars, days, ts) VALUES(?,?,?,?)",
-            (user_id, p.total_amount, PREMIUM_DAYS, utcnow().isoformat())
+            (user_id, p.total_amount, plan_days, utcnow().isoformat())
         )
         if promo_code:
             try:
@@ -2887,7 +2925,7 @@ async def payment_ok(message: Message):
             except Exception:
                 log.exception("promo finalize failed")
             try:
-                await media_on_purchase(user_id, promo_code, p.total_amount)
+                await media_on_purchase(user_id, promo_code, p.total_amount, plan_days)
             except Exception:
                 log.exception("media purchase credit failed")
         await message.answer(
@@ -2902,7 +2940,7 @@ async def payment_ok(message: Message):
                 owner_id,
                 f"💰 <b>Новая покупка</b>\n"
                 f"👤 {esc(name)} <code>{user_id}</code>\n"
-                f"⭐ {p.total_amount} звёзд · {PREMIUM_DAYS} дней"
+                f"⭐ {p.total_amount} звёзд · {plan_days} {_days_word(plan_days)}"
                 + (f"\n🎟 Промокод: <code>{esc(promo_code)}</code>" if promo_code else "")
             )
         except Exception:
@@ -3546,13 +3584,11 @@ async def send_promo_result(message, res):
             f"Действует до: <b>{res['until'].astimezone().strftime('%d.%m.%Y %H:%M')}</b>"
         )
     else:
-        new_price = discounted_price(PREMIUM_PRICE_STARS, res["value"])
+        pend_ = (res["code"], res["value"])
         await message.answer(
             f"🎟 <b>Промокод принят!</b>\n"
-            f"Скидка <b>{res['value']}%</b> на покупку Premium: "
-            f"<s>{PREMIUM_PRICE_STARS}</s> → <b>{new_price} ⭐</b>",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=f"⭐ Купить за {new_price}⭐", callback_data="buy_premium")],
+            f"Скидка <b>{res['value']}%</b> на любой тариф Premium:\n\n" + plans_text(pend_, header=False),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=plans_rows(pend_) + [
                 [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:main")],
             ])
         )
@@ -5886,7 +5922,7 @@ async def business_ai(message: Message, bot: Bot):
     can, used, limit, premium = await check_limit(owner_uid)
     if not can:
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"⭐ Купить Premium ({PREMIUM_PRICE_STARS}⭐)",
+            [InlineKeyboardButton(text=f"⭐ Купить Premium (от {PREMIUM_MIN_PRICE}⭐)",
                                   callback_data="buy_premium")]
         ])
         await bot.edit_message_text(
