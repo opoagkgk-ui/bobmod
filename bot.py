@@ -20,7 +20,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
     BusinessConnection, BusinessMessagesDeleted,
@@ -375,6 +375,17 @@ async def init_db():
             PRIMARY KEY (owner_id, peer_id)
         )""",
         "CREATE TABLE IF NOT EXISTS spy_off (user_id INTEGER PRIMARY KEY)",
+        """CREATE TABLE IF NOT EXISTS media (
+            user_id INTEGER PRIMARY KEY, status TEXT NOT NULL, platform TEXT, link TEXT,
+            subs INTEGER, about TEXT, agreed_at TEXT, created_at TEXT, approved_at TEXT,
+            promo_code TEXT, ref_name TEXT UNIQUE,
+            balance INTEGER NOT NULL DEFAULT 0, refs INTEGER NOT NULL DEFAULT 0,
+            sales INTEGER NOT NULL DEFAULT 0, earned INTEGER NOT NULL DEFAULT 0
+        )""",
+        """CREATE TABLE IF NOT EXISTS media_withdrawals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, amount INTEGER NOT NULL,
+            phone TEXT, bank TEXT, status TEXT NOT NULL, created_at TEXT, done_at TEXT
+        )""",
         """CREATE TABLE IF NOT EXISTS winter_meta (
             key TEXT PRIMARY KEY, value TEXT
         )""",
@@ -1151,17 +1162,7 @@ async def cb_check_sub(call: CallbackQuery):
     if pending:
         referrer_id = pending[0]
         if await register_referral(user_id, referrer_id):
-            until = await grant_premium(referrer_id, hours=REF_BONUS_HOURS)
-            await mark_referral_rewarded(user_id)
-            try:
-                await bot_ref.send_message(
-                    referrer_id,
-                    f"🎉 <b>+{REF_BONUS_HOURS} часов Premium</b>\n"
-                    f"По вашей ссылке пришёл новый пользователь.\n"
-                    f"Premium активен до: <b>{until.astimezone().strftime('%d.%m.%Y %H:%M')}</b>"
-                )
-            except Exception:
-                pass
+            await reward_referral(user_id, referrer_id)
         await db_execute("DELETE FROM pending_referrals WHERE user_id=?", (user_id,))
     await call.answer("✅ Спасибо за подписку!", show_alert=True)
     try:
@@ -1183,6 +1184,7 @@ def main_menu():
         [InlineKeyboardButton(text="🖱 Кликер", callback_data="menu:clicker")],
         [InlineKeyboardButton(text="🤖 Bob AI", callback_data="menu:ai")],
         [InlineKeyboardButton(text="🎮 Игры с ИИ", callback_data="ag:menu")],
+        [InlineKeyboardButton(text="📣 Медиа", callback_data="menu:media")],
         [InlineKeyboardButton(text="📖 Возможности", callback_data="menu:help")],
     ])
 
@@ -1212,38 +1214,36 @@ async def cmd_start(message: Message, command: Command):
     if not user:
         return
 
+    # Реф-ссылку запоминаем ДО проверки подписки — засчитается после подписки на канал
+    if command.args:
+        referrer_id = None
+        if command.args.startswith("ref_"):
+            try:
+                referrer_id = int(command.args[4:])
+            except (ValueError, IndexError):
+                pass
+        else:
+            media_id = await media_by_ref(command.args)
+            is_new = not await db_fetchone("SELECT 1 FROM users WHERE user_id=?", (user.id,))
+            if media_id and is_new:
+                referrer_id = media_id
+        if referrer_id:
+            await db_execute(
+                "INSERT OR REPLACE INTO pending_referrals(user_id, referrer_id, ts) VALUES(?,?,?)",
+                (user.id, referrer_id, utcnow().isoformat())
+            )
+
     if user.id != owner_id and not await check_subscription(user.id):
         await show_sub_screen(message)
         return
 
     await ensure_user(user.id, user.first_name, user.username)
 
-    if command.args and command.args.startswith("ref_"):
-        try:
-            referrer_id = int(command.args[4:])
-            await db_execute(
-                "INSERT OR REPLACE INTO pending_referrals(user_id, referrer_id, ts) VALUES(?,?,?)",
-                (user.id, referrer_id, utcnow().isoformat())
-            )
-        except (ValueError, IndexError):
-            pass
-
     pending = await db_fetchone("SELECT referrer_id FROM pending_referrals WHERE user_id=?", (user.id,))
     if pending:
         referrer_id = pending[0]
         if await register_referral(user.id, referrer_id):
-            until = await grant_premium(referrer_id, hours=REF_BONUS_HOURS)
-            await mark_referral_rewarded(user.id)
-            log.info("Referral: %s → %s (+%dh)", user.id, referrer_id, REF_BONUS_HOURS)
-            try:
-                await bot_ref.send_message(
-                    referrer_id,
-                    f"🎉 <b>+{REF_BONUS_HOURS} часов Premium</b>\n"
-                    f"По вашей ссылке пришёл новый пользователь.\n"
-                    f"Premium активен до: <b>{until.astimezone().strftime('%d.%m.%Y %H:%M')}</b>"
-                )
-            except Exception:
-                pass
+            await reward_referral(user.id, referrer_id)
         await db_execute("DELETE FROM pending_referrals WHERE user_id=?", (user.id,))
 
     premium = await is_premium(user.id)
@@ -2074,6 +2074,9 @@ async def cmd_cancel(message: Message):
     user = message.from_user
     if not user:
         return
+    if media_flow.pop(user.id, None) or (user.id == owner_id and media_admin.pop(owner_id, None)):
+        await message.answer("❌ Отменено.")
+        return
     if user.id in ai_games:
         ai_games.pop(user.id, None)
         await message.answer("❌ Игра остановлена")
@@ -2095,6 +2098,538 @@ async def cmd_cancel(message: Message):
 @router.message(F.chat.type == "private", F.sticker)
 async def strike_sticker_entry(message: Message):
     await collect_strike_sticker(message)
+
+
+# ============================================================
+# 📣 МЕДИА-ПРОГРАММА
+# ============================================================
+MEDIA_REF_HOURS = 24          # Premium медиа за приглашённого (вместо обычных REF_BONUS_HOURS)
+MEDIA_REF_RUB = 2             # ₽ на медиа-баланс за приглашённого
+MEDIA_PROMO_PERCENT = 20      # скидка по личному промокоду медиа
+MEDIA_MIN_WITHDRAW = 100      # минимальная сумма вывода, ₽
+MEDIA_PAYOUT_DAYS = 7
+MEDIA_MIN_SUBS = {"tg": 50, "tiktok": 200, "youtube": 100}
+MEDIA_PLATFORMS = {"tg": "Telegram-канал", "tiktok": "TikTok", "youtube": "YouTube"}
+MEDIA_REF_RE = re.compile(r"^[a-z0-9_]{3,32}$")
+PHONE_RE = re.compile(r"^\+?[78]\d{10}$")
+
+media_flow: dict[int, dict] = {}     # анкеты и вывод у пользователей
+media_admin: dict[int, dict] = {}    # шаги владельца при одобрении
+
+MEDIA_RULES = (
+    "📄 <b>Условия медиа-программы BobMod</b>\n"
+    "─────────────\n"
+    "<b>1. Кто может стать медиа</b>\n"
+    f"• Telegram-канал от {MEDIA_MIN_SUBS['tg']} подписчиков, или\n"
+    f"• TikTok от {MEDIA_MIN_SUBS['tiktok']} подписчиков, или\n"
+    f"• YouTube от {MEDIA_MIN_SUBS['youtube']} подписчиков.\n"
+    "Каждая заявка проверяется вручную. Администрация вправе отказать без объяснения причин.\n\n"
+    "<b>2. Что получает медиа</b>\n"
+    f"• Личную реферальную ссылку: за каждого нового пользователя, который перешёл по ней "
+    f"и подписался на канал бота, — <b>{MEDIA_REF_HOURS} ч Premium</b> и <b>{MEDIA_REF_RUB} ₽</b> на медиа-баланс.\n"
+    f"• Личный промокод на скидку <b>{MEDIA_PROMO_PERCENT}%</b> на Premium. С каждой покупки по промокоду "
+    f"разница в цене зачисляется на медиа-баланс.\n\n"
+    "<b>3. Выплаты</b>\n"
+    f"• Вывод доступен от <b>{MEDIA_MIN_WITHDRAW} ₽</b>.\n"
+    "• Выплаты производятся <b>только по номеру телефона</b> (СБП) на банк, привязанный к номеру. "
+    "Медиа сам отвечает за правильность номера и банка.\n"
+    f"• Срок выплаты — до <b>{MEDIA_PAYOUT_DAYS} дней</b> с момента заявки.\n"
+    "• Медиа самостоятельно уплачивает налоги с полученного дохода, если это требуется по закону.\n\n"
+    "<b>4. Запрещено</b>\n"
+    "• Накрутка переходов и подписок, боты, фейковые и собственные дополнительные аккаунты.\n"
+    "• Покупка Premium по своему же промокоду ради начислений.\n"
+    "• Спам ссылкой и обман пользователей.\n\n"
+    "<b>5. Ответственность</b>\n"
+    "• За нарушение правил медиа-баланс может быть <b>обнулён</b>, а статус медиа — снят без выплаты.\n"
+    "• Администрация может изменить условия программы, предупредив медиа в боте или канале.\n"
+    "• Статус медиа может быть снят по решению администрации; накопленный честным путём баланс "
+    "в этом случае остаётся доступным к выводу.\n\n"
+    "Подавая заявку, вы подтверждаете, что прочитали и принимаете эти условия."
+)
+
+
+async def media_get(user_id: int):
+    return await db_fetchone(
+        "SELECT status, platform, link, subs, about, promo_code, ref_name, balance, refs, sales, earned "
+        "FROM media WHERE user_id=?", (user_id,))
+
+
+async def media_by_ref(name: str):
+    row = await db_fetchone("SELECT user_id FROM media WHERE ref_name=? AND status='approved'", (name.lower(),))
+    return row[0] if row else None
+
+
+async def media_credit(user_id: int, rub: int, kind: str):
+    col = "refs" if kind == "ref" else "sales"
+    await db_execute_strict(
+        f"UPDATE media SET balance = balance + ?, earned = earned + ?, {col} = {col} + 1 WHERE user_id=?",
+        (rub, rub, user_id))
+
+
+def _media_kb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def render_media(target, user_id: int, edit=True):
+    m = await media_get(user_id)
+    rows = []
+    if m and m[0] == "revoked" and m[7] > 0:
+        balance = m[7]
+        pending = await db_fetchone(
+            "SELECT amount FROM media_withdrawals WHERE user_id=? AND status='pending'", (user_id,))
+        text = f"📣 <b>Медиа-кабинет</b>\n\nСтатус медиа снят.\n💰 Остаток к выводу: <b>{balance} ₽</b>"
+        if pending:
+            text += f"\n\n⏳ Заявка на вывод <b>{pending[0]} ₽</b> в обработке"
+        else:
+            rows.append([InlineKeyboardButton(text=f"💸 Вывести {balance} ₽", callback_data="media:withdraw")])
+    elif m and m[0] == "approved":
+        status, platform, link, subs, about, promo, ref, balance, refs, sales, earned = m
+        ref_link = f"https://t.me/{BOT_USERNAME}?start={ref}"
+        pending = await db_fetchone(
+            "SELECT amount FROM media_withdrawals WHERE user_id=? AND status='pending'", (user_id,))
+        text = (
+            "📣 <b>Медиа-кабинет</b>\n─────────────\n"
+            f"💰 Баланс: <b>{balance} ₽</b>\n"
+            f"📈 Заработано всего: <b>{earned} ₽</b>\n\n"
+            f"👥 Приглашено: <b>{refs}</b>  (+{MEDIA_REF_HOURS} ч и +{MEDIA_REF_RUB} ₽ за каждого)\n"
+            f"🛒 Покупок по промокоду: <b>{sales}</b>\n\n"
+            f"🔗 Ссылка: <code>{ref_link}</code>\n"
+            f"🎟 Промокод: <code>{esc(promo)}</code>  (−{MEDIA_PROMO_PERCENT}% на Premium)\n"
+        )
+        if pending:
+            text += f"\n⏳ Заявка на вывод <b>{pending[0]} ₽</b> в обработке (до {MEDIA_PAYOUT_DAYS} дней)"
+        elif balance >= MEDIA_MIN_WITHDRAW:
+            rows.append([InlineKeyboardButton(text=f"💸 Вывести {balance} ₽", callback_data="media:withdraw")])
+        else:
+            text += f"\n<i>Вывод от {MEDIA_MIN_WITHDRAW} ₽ — осталось {MEDIA_MIN_WITHDRAW - balance} ₽</i>"
+    elif m and m[0] == "pending":
+        text = "📣 <b>Медиа-программа</b>\n\n⏳ Ваша заявка на рассмотрении. Мы сообщим о решении."
+    else:
+        text = (
+            "📣 <b>Медиа-программа BobMod</b>\n─────────────\n"
+            "Ведёшь канал, TikTok или YouTube? Рассказывай о BobMod и зарабатывай:\n\n"
+            f"🔗 Личная ссылка — <b>{MEDIA_REF_HOURS} ч Premium + {MEDIA_REF_RUB} ₽</b> за каждого нового пользователя\n"
+            f"🎟 Личный промокод −{MEDIA_PROMO_PERCENT}% — деньги с каждой покупки тебе на баланс\n"
+            f"💸 Вывод от {MEDIA_MIN_WITHDRAW} ₽ по номеру телефона\n\n"
+            f"Требования: TG от {MEDIA_MIN_SUBS['tg']}, TikTok от {MEDIA_MIN_SUBS['tiktok']} "
+            f"или YouTube от {MEDIA_MIN_SUBS['youtube']} подписчиков."
+        )
+        if m and m[0] == "rejected":
+            text += "\n\n<i>Прошлая заявка была отклонена — можно подать новую.</i>"
+        if not m or m[0] in ("rejected",):
+            rows.append([InlineKeyboardButton(text="📝 Подать заявку", callback_data="media:apply")])
+    rows.append([InlineKeyboardButton(text="📄 Условия программы", callback_data="media:rules")])
+    rows.append(back_button())
+    kb = _media_kb(rows)
+    if edit:
+        try:
+            await target.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+            return
+        except TelegramBadRequest:
+            pass
+    await target.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data == "menu:media")
+async def cb_media_menu(call: CallbackQuery):
+    if not await require_sub(call):
+        return
+    media_flow.pop(call.from_user.id, None)
+    await render_media(call.message, call.from_user.id)
+    await call.answer()
+
+
+@router.callback_query(F.data == "media:rules")
+async def cb_media_rules(call: CallbackQuery):
+    await call.message.answer(MEDIA_RULES, reply_markup=_media_kb([back_button("menu:media")]))
+    await call.answer()
+
+
+@router.callback_query(F.data == "media:apply")
+async def cb_media_apply(call: CallbackQuery):
+    uid = call.from_user.id
+    m = await media_get(uid)
+    if m and m[0] in ("pending", "approved", "revoked"):
+        await call.answer("Подать заявку сейчас нельзя", show_alert=True)
+        return
+    media_flow[uid] = {"step": "agree"}
+    await call.message.answer(
+        MEDIA_RULES + "\n\n<b>Прочитайте условия полностью и подтвердите согласие.</b>",
+        reply_markup=_media_kb([
+            [InlineKeyboardButton(text="✅ Я прочитал(а) и согласен(на)", callback_data="media:agree")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="menu:media")],
+        ]))
+    await call.answer()
+
+
+@router.callback_query(F.data == "media:agree")
+async def cb_media_agree(call: CallbackQuery):
+    uid = call.from_user.id
+    if media_flow.get(uid, {}).get("step") != "agree":
+        await call.answer("Начните заявку заново", show_alert=True)
+        return
+    media_flow[uid] = {"step": "platform", "agreed_at": utcnow().isoformat()}
+    await call.message.edit_text(
+        "📝 <b>Заявка · шаг 1/4</b>\n\nГде ты ведёшь блог?",
+        reply_markup=_media_kb([[InlineKeyboardButton(text=v, callback_data=f"media:pf:{k}")]
+                                for k, v in MEDIA_PLATFORMS.items()]
+                               + [[InlineKeyboardButton(text="❌ Отмена", callback_data="menu:media")]]))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("media:pf:"))
+async def cb_media_platform(call: CallbackQuery):
+    uid = call.from_user.id
+    pf = call.data.split(":")[2]
+    if media_flow.get(uid, {}).get("step") != "platform" or pf not in MEDIA_PLATFORMS:
+        await call.answer("Начните заявку заново", show_alert=True)
+        return
+    media_flow[uid].update(step="link", platform=pf)
+    await call.message.edit_text(
+        f"📝 <b>Заявка · шаг 2/4</b>\n\nПришли ссылку на {MEDIA_PLATFORMS[pf]}.\n\n<i>Отмена: /cancel</i>")
+    await call.answer()
+
+
+@router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
+                F.func(lambda m: m.from_user and m.from_user.id in media_flow
+                       and media_flow[m.from_user.id].get("step") in ("link", "subs", "about", "phone", "bank")))
+async def media_input(message: Message):
+    uid = message.from_user.id
+    flow = media_flow[uid]
+    text = message.text.strip()
+    step = flow["step"]
+
+    if step == "link":
+        if len(text) > 200 or ("." not in text and not text.startswith("@")):
+            await message.answer("⚠️ Пришли ссылку на площадку (или @канал).")
+            return
+        flow.update(step="subs", link=text)
+        await message.answer("📝 <b>Заявка · шаг 3/4</b>\n\nСколько у тебя подписчиков? Напиши число.")
+        return
+
+    if step == "subs":
+        digits = re.sub(r"[\s.,]", "", text.lower().replace("к", "000").replace("k", "000"))
+        if not digits.isdigit():
+            await message.answer("⚠️ Напиши число, например 350.")
+            return
+        subs, need = int(digits), MEDIA_MIN_SUBS[flow["platform"]]
+        if subs < need:
+            media_flow.pop(uid, None)
+            await message.answer(
+                f"😔 Для {MEDIA_PLATFORMS[flow['platform']]} нужно от <b>{need}</b> подписчиков. "
+                "Возвращайся, когда наберёшь!", reply_markup=_media_kb([back_button("menu:media")]))
+            return
+        flow.update(step="about", subs=subs)
+        await message.answer("📝 <b>Заявка · шаг 4/4</b>\n\nКоротко о себе и о чём твой блог (до 500 символов).")
+        return
+
+    if step == "about":
+        flow["about"] = text[:500]
+        u = message.from_user
+        await db_execute_strict(
+            "INSERT INTO media(user_id, status, platform, link, subs, about, agreed_at, created_at) "
+            "VALUES(?, 'pending', ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET status='pending', platform=excluded.platform, "
+            "link=excluded.link, subs=excluded.subs, about=excluded.about, agreed_at=excluded.agreed_at, "
+            "created_at=excluded.created_at",
+            (uid, flow["platform"], flow["link"], flow["subs"], flow["about"], flow["agreed_at"],
+             utcnow().isoformat()))
+        media_flow.pop(uid, None)
+        await message.answer("✅ Заявка отправлена! Мы проверим её и сообщим о решении.",
+                             reply_markup=_media_kb([back_button()]))
+        name = _user_label(u.first_name, u.username, uid)
+        await bot_ref.send_message(
+            owner_id,
+            "📣 <b>Новая заявка в медиа</b>\n─────────────\n"
+            f"👤 {name} (<code>{uid}</code>)\n"
+            f"📍 {MEDIA_PLATFORMS[flow['platform']]}: {esc(flow['link'])}\n"
+            f"👥 Подписчиков: <b>{flow['subs']}</b>\n"
+            f"💬 {esc(flow['about'])}\n\n"
+            "✅ Условия программы приняты",
+            disable_web_page_preview=True,
+            reply_markup=_media_kb([[
+                InlineKeyboardButton(text="✅ Принять", callback_data=f"madm:ok:{uid}"),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"madm:no:{uid}"),
+            ]]))
+        return
+
+    if step == "phone":
+        phone = re.sub(r"[\s\-()]", "", text)
+        if not PHONE_RE.match(phone):
+            await message.answer("⚠️ Номер в формате +79991234567")
+            return
+        phone = "+7" + phone[-10:]
+        flow.update(step="bank", phone=phone)
+        await message.answer("🏦 В какой банк отправить? Например: Сбер, Т-Банк, Альфа.")
+        return
+
+    if step == "bank":
+        flow.update(step="confirm", bank=text[:50])
+        m = await media_get(uid)
+        await message.answer(
+            "💸 <b>Проверь заявку на вывод</b>\n\n"
+            f"Сумма: <b>{m[7]} ₽</b>\nНомер: <code>{flow['phone']}</code>\nБанк: <b>{esc(flow['bank'])}</b>\n\n"
+            f"Выплата по СБП в течение {MEDIA_PAYOUT_DAYS} дней. Ошибка в номере или банке — "
+            "ответственность получателя.",
+            reply_markup=_media_kb([
+                [InlineKeyboardButton(text="✅ Всё верно, отправить", callback_data="media:wconfirm")],
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="menu:media")],
+            ]))
+
+
+@router.callback_query(F.data == "media:withdraw")
+async def cb_media_withdraw(call: CallbackQuery):
+    uid = call.from_user.id
+    m = await media_get(uid)
+    if not m or m[0] not in ("approved", "revoked") or m[7] <= 0 or (
+            m[0] == "approved" and m[7] < MEDIA_MIN_WITHDRAW):
+        await call.answer(f"Вывод доступен от {MEDIA_MIN_WITHDRAW} ₽", show_alert=True)
+        return
+    if await db_fetchone("SELECT 1 FROM media_withdrawals WHERE user_id=? AND status='pending'", (uid,)):
+        await call.answer("У вас уже есть заявка в обработке", show_alert=True)
+        return
+    media_flow[uid] = {"step": "phone"}
+    await call.message.answer(
+        f"💸 <b>Вывод {m[7]} ₽</b>\n\nВыплаты — только по номеру телефона (СБП).\n"
+        "Напиши номер, к которому привязан банк:\n\n<i>Отмена: /cancel</i>")
+    await call.answer()
+
+
+@router.callback_query(F.data == "media:wconfirm")
+async def cb_media_wconfirm(call: CallbackQuery):
+    uid = call.from_user.id
+    flow = media_flow.get(uid, {})
+    if flow.get("step") != "confirm":
+        await call.answer("Начните заново", show_alert=True)
+        return
+    media_flow.pop(uid, None)
+    async with PROMO_LOCK:
+        m = await media_get(uid)
+        amount = m[7] if m else 0
+        min_amount = 1 if m and m[0] == "revoked" else MEDIA_MIN_WITHDRAW
+        if amount < min_amount or await db_fetchone(
+                "SELECT 1 FROM media_withdrawals WHERE user_id=? AND status='pending'", (uid,)):
+            await call.answer("Вывод сейчас недоступен", show_alert=True)
+            return
+        await db_execute_strict("UPDATE media SET balance = balance - ? WHERE user_id=?", (amount, uid))
+        res = await db_execute_strict(
+            "INSERT INTO media_withdrawals(user_id, amount, phone, bank, status, created_at) "
+            "VALUES(?,?,?,?, 'pending', ?) RETURNING id",
+            (uid, amount, flow["phone"], flow["bank"], utcnow().isoformat()))
+        wid = res.rows[0][0]
+    await call.message.edit_text(
+        f"✅ Заявка на вывод <b>{amount} ₽</b> принята.\nДеньги придут в течение {MEDIA_PAYOUT_DAYS} дней.",
+        reply_markup=_media_kb([back_button("menu:media")]))
+    u = call.from_user
+    await bot_ref.send_message(
+        owner_id,
+        f"💸 <b>Заявка на вывод #{wid}</b>\n─────────────\n"
+        f"👤 {_user_label(u.first_name, u.username, uid)} (<code>{uid}</code>)\n"
+        f"💰 Сумма: <b>{amount} ₽</b>\n"
+        f"📱 Номер: <code>{flow['phone']}</code>\n"
+        f"🏦 Банк: <b>{esc(flow['bank'])}</b>\n"
+        f"⏰ Выплатить до: {(utcnow() + timedelta(days=MEDIA_PAYOUT_DAYS)).astimezone(MSK).strftime('%d.%m.%Y')}",
+        reply_markup=_media_kb([[
+            InlineKeyboardButton(text="✅ Выплачено", callback_data=f"madm:paid:{wid}"),
+            InlineKeyboardButton(text="↩️ Отклонить", callback_data=f"madm:wno:{wid}"),
+        ]]))
+    await call.answer()
+
+
+# ---------- Владелец ----------
+@router.callback_query(F.data.startswith("madm:"))
+async def cb_media_admin(call: CallbackQuery):
+    if call.from_user.id != owner_id:
+        await call.answer()
+        return
+    _, action, arg = call.data.split(":")
+    arg = int(arg)
+
+    if action == "ok":
+        m = await media_get(arg)
+        if not m or m[0] != "pending":
+            await call.answer("Заявка уже обработана", show_alert=True)
+            return
+        media_admin[owner_id] = {"step": "promo", "target": arg}
+        await call.message.edit_reply_markup(reply_markup=None)
+        await call.message.answer(
+            f"✅ Принимаем <code>{arg}</code>.\n\n1️⃣ Придумай <b>личный промокод</b> "
+            f"(−{MEDIA_PROMO_PERCENT}%): 3–32 символа, буквы, цифры, _ и -.\n\n<i>Отмена: /cancel</i>")
+    elif action == "no":
+        m = await media_get(arg)
+        if not m or m[0] != "pending":
+            await call.answer("Заявка уже обработана", show_alert=True)
+            return
+        await db_execute("UPDATE media SET status='rejected' WHERE user_id=?", (arg,))
+        await call.message.edit_text(call.message.html_text + "\n\n❌ <b>Отклонено</b>")
+        try:
+            await bot_ref.send_message(arg, "😔 К сожалению, ваша заявка в медиа-программу отклонена.")
+        except Exception:
+            pass
+    elif action in ("paid", "wno"):
+        row = await db_fetchone("SELECT user_id, amount, status FROM media_withdrawals WHERE id=?", (arg,))
+        if not row or row[2] != "pending":
+            await call.answer("Заявка уже обработана", show_alert=True)
+            return
+        uid, amount, _ = row
+        if action == "paid":
+            await db_execute_strict("UPDATE media_withdrawals SET status='paid', done_at=? WHERE id=?",
+                                    (utcnow().isoformat(), arg))
+            await call.message.edit_text(call.message.html_text + "\n\n✅ <b>Выплачено</b>")
+            note = f"✅ Выплата <b>{amount} ₽</b> отправлена! Проверь банк."
+        else:
+            await db_execute_strict("UPDATE media_withdrawals SET status='rejected', done_at=? WHERE id=?",
+                                    (utcnow().isoformat(), arg))
+            await db_execute_strict("UPDATE media SET balance = balance + ? WHERE user_id=?", (amount, uid))
+            await call.message.edit_text(call.message.html_text + "\n\n↩️ <b>Отклонено, баланс возвращён</b>")
+            note = (f"↩️ Заявка на вывод {amount} ₽ отклонена, деньги вернулись на медиа-баланс. "
+                    "Проверь номер и банк и подай заявку снова.")
+        try:
+            await bot_ref.send_message(uid, note)
+        except Exception:
+            pass
+    await call.answer()
+
+
+@router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
+                F.func(lambda m: m.from_user and m.from_user.id == owner_id and owner_id in media_admin))
+async def media_admin_input(message: Message):
+    flow = media_admin[owner_id]
+    text = message.text.strip()
+    target = flow["target"]
+
+    if flow["step"] == "promo":
+        code = normalize_promo_code(text)
+        if not code:
+            await message.answer("⚠️ Промокод: 3–32 символа, буквы, цифры, _ и -.")
+            return
+        if await promo_load(code):
+            await message.answer("⚠️ Такой промокод уже есть, придумай другой.")
+            return
+        flow.update(step="ref", promo=code)
+        await message.answer(
+            f"🎟 Промокод: <code>{esc(code)}</code>\n\n2️⃣ Теперь <b>название реф-ссылки</b>: "
+            "латиница в нижнем регистре, цифры и _, 3–32 символа.\n"
+            f"Ссылка будет такой: <code>t.me/{BOT_USERNAME}?start=название</code>")
+        return
+
+    if flow["step"] == "ref":
+        name = text.lower()
+        if not MEDIA_REF_RE.match(name) or name.startswith("ref_"):
+            await message.answer("⚠️ Только a-z, 0-9 и _, 3–32 символа, без префикса ref_.")
+            return
+        if await db_fetchone("SELECT 1 FROM media WHERE ref_name=?", (name,)):
+            await message.answer("⚠️ Такое название уже занято.")
+            return
+        try:
+            await create_promo({"code": flow["promo"], "kind": "discount", "value": MEDIA_PROMO_PERCENT,
+                                "max_uses": 0, "expire_days": 0})
+        except ValueError as e:
+            await message.answer(f"⚠️ {esc(str(e))}")
+            flow["step"] = "promo"
+            return
+        await db_execute_strict(
+            "UPDATE media SET status='approved', promo_code=?, ref_name=?, approved_at=? WHERE user_id=?",
+            (flow["promo"], name, utcnow().isoformat(), target))
+        media_admin.pop(owner_id, None)
+        link = f"https://t.me/{BOT_USERNAME}?start={name}"
+        await message.answer(f"✅ Медиа <code>{target}</code> одобрен.\n🎟 <code>{esc(flow['promo'])}</code>\n🔗 {link}",
+                             disable_web_page_preview=True)
+        try:
+            await bot_ref.send_message(
+                target,
+                "🎉 <b>Добро пожаловать в медиа-программу BobMod!</b>\n\n"
+                f"🔗 Твоя ссылка: <code>{link}</code>\n"
+                f"🎟 Твой промокод: <code>{esc(flow['promo'])}</code> (−{MEDIA_PROMO_PERCENT}% на Premium)\n\n"
+                "Статистика и баланс — в главном меню → 📣 Медиа.",
+                reply_markup=_media_kb([[InlineKeyboardButton(text="📣 Открыть кабинет", callback_data="menu:media")]]))
+        except Exception:
+            pass
+
+
+async def media_on_purchase(buyer_id: int, promo_code: str, paid: int):
+    """Начисление медиа за покупку по его промокоду."""
+    row = await db_fetchone("SELECT user_id FROM media WHERE promo_code=? AND status='approved'", (promo_code,))
+    if not row or row[0] == buyer_id:
+        return
+    media_id = row[0]
+    rub = max(0, PREMIUM_PRICE_STARS - paid)
+    if not rub:
+        return
+    await media_credit(media_id, rub, "sale")
+    try:
+        await bot_ref.send_message(media_id, f"🛒 Покупка по твоему промокоду! <b>+{rub} ₽</b> на медиа-баланс.")
+    except Exception:
+        pass
+
+
+async def reward_referral(new_user_id: int, referrer_id: int):
+    """Награда пригласившему: обычный пользователь или медиа."""
+    media = await media_get(referrer_id)
+    is_media = bool(media and media[0] == "approved")
+    hours = MEDIA_REF_HOURS if is_media else REF_BONUS_HOURS
+    until = await grant_premium(referrer_id, hours=hours)
+    await mark_referral_rewarded(new_user_id)
+    extra = ""
+    if is_media:
+        await media_credit(referrer_id, MEDIA_REF_RUB, "ref")
+        extra = f"\n💰 <b>+{MEDIA_REF_RUB} ₽</b> на медиа-баланс"
+    log.info("Referral: %s → %s (+%dh%s)", new_user_id, referrer_id, hours, " media" if is_media else "")
+    try:
+        await bot_ref.send_message(
+            referrer_id,
+            f"🎉 <b>+{hours} часов Premium</b>{extra}\n"
+            f"По вашей ссылке пришёл новый пользователь.\n"
+            f"Premium активен до: <b>{until.astimezone().strftime('%d.%m.%Y %H:%M')}</b>")
+    except Exception:
+        pass
+
+
+@router.message(Command("media"))
+async def cmd_media_admin(message: Message):
+    if message.from_user.id != owner_id:
+        return
+    rows = await db_fetchall(
+        "SELECT m.user_id, m.ref_name, m.promo_code, m.balance, m.refs, m.sales, m.earned, u.first_name, u.username "
+        "FROM media m LEFT JOIN users u ON u.user_id=m.user_id WHERE m.status='approved' ORDER BY m.earned DESC")
+    pend = await db_fetchall("SELECT id, user_id, amount FROM media_withdrawals WHERE status='pending'")
+    lines = [f"• {_user_label(fn, un, u)} <code>{u}</code> — 🔗{r} 🎟{esc(p)}\n"
+             f"   💰{b}₽ · 👥{rf} · 🛒{s} · всего {e}₽"
+             for u, r, p, b, rf, s, e, fn, un in rows or []]
+    await message.answer(
+        "📣 <b>Медиа</b>\n\n" + ("\n".join(lines) or "Пока никого") +
+        f"\n\n💸 Ожидают выплаты: <b>{len(pend or [])}</b>"
+        + "".join(f"\n  #{i} · <code>{u}</code> · {a} ₽" for i, u, a in pend or []) +
+        "\n\n/mediarevoke ID — снять статус (баланс остаётся)\n/mediazero ID — обнулить баланс за нарушение")
+
+
+@router.message(Command("mediarevoke", "mediazero"))
+async def cmd_media_revoke(message: Message, command: CommandObject):
+    if message.from_user.id != owner_id:
+        return
+    try:
+        uid = int((command.args or "").strip())
+    except ValueError:
+        await message.answer("Укажи ID: /mediarevoke 123456")
+        return
+    m = await media_get(uid)
+    if not m:
+        await message.answer("Такого медиа нет.")
+        return
+    if command.command == "mediazero":
+        await db_execute_strict("UPDATE media SET balance=0 WHERE user_id=?", (uid,))
+        await message.answer(f"🧹 Баланс медиа <code>{uid}</code> обнулён.")
+        note = "⚠️ Ваш медиа-баланс обнулён за нарушение условий программы."
+    else:
+        await db_execute_strict("UPDATE media SET status='revoked' WHERE user_id=?", (uid,))
+        if m[5]:
+            await db_execute("DELETE FROM promo_codes WHERE code=?", (m[5],))
+        await message.answer(f"🚫 Статус медиа <code>{uid}</code> снят, промокод удалён.")
+        note = "ℹ️ Ваш статус медиа снят. Накопленный баланс можно вывести через кабинет."
+    try:
+        await bot_ref.send_message(uid, note)
+    except Exception:
+        pass
 
 
 @router.message(F.chat.type == "private", ~F.text.startswith("/"))
@@ -2284,6 +2819,10 @@ async def payment_ok(message: Message):
                 await promo_finalize_payment(user_id, promo_code)
             except Exception:
                 log.exception("promo finalize failed")
+            try:
+                await media_on_purchase(user_id, promo_code, p.total_amount)
+            except Exception:
+                log.exception("media purchase credit failed")
         await message.answer(
             f"✅ <b>Premium активирован</b>\n\n"
             f"Теперь вам доступно <b>{PREMIUM_DAILY_LIMIT} запросов в день</b>.\n"
@@ -6349,7 +6888,8 @@ def winter_main_menu():
          InlineKeyboardButton(text="⛄ Кликер", callback_data="menu:clicker")],
         [InlineKeyboardButton(text="🤖 Bob AI", callback_data="menu:ai"),
          InlineKeyboardButton(text="🎮 Игры с ИИ", callback_data="ag:menu")],
-        [InlineKeyboardButton(text="🎄 Мои игрушки", callback_data="toy:progress")],
+        [InlineKeyboardButton(text="🎄 Мои игрушки", callback_data="toy:progress"),
+         InlineKeyboardButton(text="📣 Медиа", callback_data="menu:media")],
         [InlineKeyboardButton(text="📖 Возможности", callback_data="menu:help")],
     ])
 
