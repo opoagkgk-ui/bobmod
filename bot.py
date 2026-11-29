@@ -6179,7 +6179,7 @@ async def business_qr(message: Message, bot: Bot):
 STT_MAX_MB = 20
 
 
-async def transcribe_audio(data: bytes, filename: str) -> str:
+async def transcribe_audio(data: bytes, filename: str, language: str = "ru") -> str:
     key = os.getenv("GROQ_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Не задан GROQ_API_KEY")
@@ -6188,14 +6188,17 @@ async def transcribe_audio(data: bytes, filename: str) -> str:
             "https://api.groq.com/openai/v1/audio/transcriptions",
             headers={"Authorization": f"Bearer {key}"},
             files={"file": (filename, data)},
-            data={"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0"},
+            # Язык задаём явно: без него Whisper иногда переводит русскую речь на английский
+            data={"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0",
+                  "language": language,
+                  **({"prompt": "Расшифровка голосового сообщения на русском языке."} if language == "ru" else {})},
         )
     if r.status_code != 200:
         raise RuntimeError(f"Groq HTTP {r.status_code}: {r.text[:150]}")
     return (r.json().get("text") or "").strip()
 
 
-@router.business_message(F.text.regexp(r"^\.stt\s*$"))
+@router.business_message(F.text.regexp(r"^\.stt(\s+[a-zA-Z]{2})?\s*$"))
 async def business_stt(message: Message, bot: Bot):
     owner_uid = await _check_owner_command(message)
     if not owner_uid:
@@ -6241,7 +6244,8 @@ async def business_stt(message: Message, bot: Bot):
         buf = BytesIO()
         await bot.download(fid, destination=buf)
         ext = "mp4" if ctype == "video_note" else "ogg"
-        text = await transcribe_audio(buf.getvalue(), f"voice.{ext}")
+        stt_lang = (message.text.split()[1].lower() if len(message.text.split()) > 1 else "ru")
+        text = await transcribe_audio(buf.getvalue(), f"voice.{ext}", stt_lang)
         await increment_usage(owner_uid)
         sender = r.from_user.full_name if r.from_user else "—"
         if text:
