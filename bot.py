@@ -1193,15 +1193,16 @@ def main_menu():
     if winter_decor_active():
         return winter_main_menu()
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎰 Рулетка", callback_data="spin:start")],
-        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings")],
-        [InlineKeyboardButton(text="💎 Premium", callback_data="menu:premium")],
-        [InlineKeyboardButton(text="🎁 Рефералка", callback_data="menu:ref")],
-        [InlineKeyboardButton(text="🖱 Кликер", callback_data="menu:clicker")],
-        [InlineKeyboardButton(text="🤖 Bob AI", callback_data="menu:ai")],
-        [InlineKeyboardButton(text="🎮 Игры с ИИ", callback_data="ag:menu")],
-        [InlineKeyboardButton(text="📣 Медиа", callback_data="menu:media")],
-        [InlineKeyboardButton(text="📖 Возможности", callback_data="menu:help")],
+        [InlineKeyboardButton(text="🎰 Рулетка", callback_data="spin:start"),
+         InlineKeyboardButton(text="💎 Premium", callback_data="menu:premium")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
+         InlineKeyboardButton(text="🎁 Рефералка", callback_data="menu:ref")],
+        [InlineKeyboardButton(text="🤖 Bob AI", callback_data="menu:ai"),
+         InlineKeyboardButton(text="🎮 Игры с ИИ", callback_data="ag:menu")],
+        [InlineKeyboardButton(text="🖱 Кликер", callback_data="menu:clicker"),
+         InlineKeyboardButton(text="📣 Медиа", callback_data="menu:media")],
+        [InlineKeyboardButton(text="📖 Возможности", callback_data="menu:help"),
+         InlineKeyboardButton(text="🆘 Поддержка", callback_data="menu:support")],
     ])
 
 
@@ -2082,6 +2083,9 @@ async def cmd_cancel(message: Message):
     user = message.from_user
     if not user:
         return
+    if support_sessions.pop(user.id, None):
+        await message.answer("✅ Обращение в поддержку завершено.")
+        return
     if media_flow.pop(user.id, None) or (user.id == owner_id and (
             media_admin.pop(owner_id, None) or media_ad_wait.pop(owner_id, None))):
         await message.answer("❌ Отменено.")
@@ -2838,6 +2842,241 @@ async def cmd_media_revoke(message: Message, command: CommandObject):
         await bot_ref.send_message(uid, note)
     except Exception:
         pass
+
+
+# ============================================================
+# 🔴 КРАСНЫЕ КНОПКИ ВО ВСЁМ БОТЕ
+# ============================================================
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.methods import SendMessage, EditMessageText, SendPhoto, SendVideo, SendAnimation, SendDocument, EditMessageReplyMarkup, EditMessageCaption
+
+BUTTON_STYLE = "danger"   # danger — красный, primary — синий, success — зелёный
+_STYLED_METHODS = (SendMessage, EditMessageText, SendPhoto, SendVideo, SendAnimation, SendDocument,
+                   EditMessageReplyMarkup, EditMessageCaption)
+
+
+class ButtonStyler(BaseRequestMiddleware):
+    """Красит все inline-кнопки бота (поле style из Bot API 9.4)."""
+
+    async def __call__(self, make_request, bot, method):
+        try:
+            if isinstance(method, _STYLED_METHODS) and not getattr(method, "business_connection_id", None):
+                markup = getattr(method, "reply_markup", None)
+                if isinstance(markup, InlineKeyboardMarkup):
+                    data = markup.model_dump(exclude_none=True)
+                    for row in data.get("inline_keyboard", []):
+                        for btn in row:
+                            btn.setdefault("style", BUTTON_STYLE)
+                    method = method.model_copy(update={"reply_markup": data})
+        except Exception:
+            log.exception("button styler failed")
+        return await make_request(bot, method)
+
+
+# ============================================================
+# 🆘 ПОДДЕРЖКА: сначала ИИ, потом владелец
+# ============================================================
+SUPPORT_DAILY_LIMIT = 40
+SUPPORT_COOLDOWN = 3
+HUMAN_RE = re.compile(r"(позов|вызов|позвать|позовите|соедин|переключ).{0,20}(человек|оператор|админ|владел|создател|поддержк)"
+                      r"|^\s*(человек|оператор|админ)\s*[!.?]*\s*$", re.I)
+ESCALATE_TAG = "[ESCALATE]"
+
+support_sessions: dict[int, dict] = {}   # user_id → {"history": [...], "human": bool, "last": float, "day": str, "count": int}
+
+SUPPORT_PROMPT = f"""Ты — ИИ-поддержка Telegram-бота BobMod (@{BOT_USERNAME}). Отвечай пользователю по-русски, дружелюбно,
+коротко и по делу (обычно 2–6 предложений, можно короткий список). Ты помогаешь разобраться с ботом.
+
+СТРОГИЕ ПРАВИЛА:
+- Отвечай ТОЛЬКО на основе информации ниже. Не выдумывай функции, цены, сроки и правила.
+- Если ответа нет в информации ниже, вопрос про деньги/оплату/возврат/баг/ошибку/бан/жалобу/выплату медиа,
+  или пользователь просит живого человека — ответь одной короткой фразой, что передаёшь вопрос администратору,
+  и ОБЯЗАТЕЛЬНО добавь в самом конце ответа метку {ESCALATE_TAG}.
+- Никогда не проси пароли, коды из SMS, данные карт.
+- Не используй Markdown-разметку (звёздочки, решётки). Можно эмодзи.
+
+ЧТО ТАКОЕ BOBMOD
+Бот подключается к личному аккаунту Telegram через «Автоматизацию чатов» (бизнес-режим) и работает прямо в личных переписках.
+Как подключить: Профиль → Изменить → Автоматизация чатов (или Настройки → Telegram для бизнеса → Чат-боты) → выбрать @{BOT_USERNAME}
+и выдать права (читать и отвечать на сообщения, для .pub — «Управление историями»).
+Чтобы пользоваться ботом, нужно быть подписанным на канал @{CHANNEL_USERNAME}.
+
+ЧТО БОТ ДЕЛАЕТ САМ
+- Сохраняет удалённые и изменённые сообщения собеседников и присылает их в личку с ботом (было/стало).
+- Сохраняет одноразовые фото и видео. Режимы сохранения медиа в Настройках: ответ точкой «.» на медиа / любой ответ / выключено.
+- Слежка за профилем: сообщает, когда собеседник сменил имя, юзернейм или аватарку (аватарки проверяются примерно раз в 3 часа). Включить/выключить: /spy.
+- Предлагает скачать видео, если в чате прислали ссылку (можно выключить в Настройках).
+
+КОМАНДЫ В ЧАТАХ (пишутся в любой личной переписке с точкой)
+.ai вопрос — ответ ИИ прямо в чате
+.tr en текст — перевод; ответом на сообщение — перевод придёт в личку с ботом
+.stt — ответом на голосовое или кружок: расшифровка в текст (только Premium). Язык по умолчанию русский, другой: .stt en
+.save — ответом на ссылку: скачать видео или звук
+.circle — ответом на видео: сделать кружок
+.pub — ответом на фото/видео: выложить в свою историю. Срок и подпись: .pub 48 текст (6, 12, 24 или 48 часов). Нужно право «Управление историями»
+.fx 🎉 текст — сообщение с анимированным эффектом (эффекты 🔥 👍 👎 ❤️ 🎉 💩, только личные чаты)
+.anim текст — анимация текста
+.qr текст — QR-код
+.sticker — ответом на фото: сделать стикер
+.strike — серия (стрик) общения с собеседником
+.whois — информация о собеседнике
+.typing — показать «печатает»
+.mute 60 — 60 секунд бот удаляет сообщения собеседника (можно до 86400 сек; .mute 60 ID — конкретному человеку). .unmute — снять, .muted — список. Пользователей с Premium замутить нельзя
+.nomute — анти-мут: бот дублирует твои сообщения, если тебя глушат. Повторная команда выключает
+.note текст — заметка к чату; .note — показать
+.id, .ping, .game — ID чата, проверка бота, игры
+
+МЕНЮ БОТА
+- 🎰 Рулетка — крутить и выигрывать призы (в том числе Premium), попытки по таймеру.
+- ⚙️ Настройки — первый ответ новым собеседникам, автоответ в нерабочие часы и его текст, пересылка сообщений,
+  режим сохранения медиа, загрузка по ссылкам, часовой пояс, время в имени профиля.
+- 💎 Premium — покупка и промокоды. 🎁 Рефералка. 🖱 Кликер. 🤖 Bob AI (настройки ИИ). 🎮 Игры с ИИ. 📣 Медиа. 📖 Возможности.
+
+PREMIUM
+Оплата звёздами Telegram (⭐). Тарифы: 7 дней — 15⭐, 15 дней — 25⭐, 30 дней — 50⭐, 90 дней — 150⭐.
+Даёт: {PREMIUM_DAILY_LIMIT} запросов ИИ в день вместо {FREE_DAILY_LIMIT}, задержка ИИ {AI_COOLDOWN_PREMIUM} сек вместо {AI_COOLDOWN_FREE},
+без водяного знака, иммунитет от .mute, настройка ИИ под себя, расшифровка голосовых .stt.
+Промокод вводится: 💎 Premium → 🎟 Промокод. Бывают промокоды на скидку и на бесплатные дни.
+
+РЕФЕРАЛКА
+Личная ссылка в разделе 🎁 Рефералка. За каждого нового пользователя, который перешёл и подписался на канал, —
+{REF_BONUS_HOURS} часов Premium. Если приглашённый купит Premium — бонусные дни.
+
+МЕДИА-ПРОГРАММА
+Для блогеров: Telegram-канал от 50, TikTok от 200 или YouTube от 100 подписчиков. Заявка: 📣 Медиа → Подать заявку, заявки проверяются вручную.
+Медиа получает личную ссылку и промокод, уровни 🥉 бронза → 🥈 серебро → 🥇 золото (повышает администрация).
+Вывод от 100 ₽ только по номеру телефона (СБП), срок до 7 дней. Подробные условия — в разделе 📣 Медиа.
+Любые вопросы про конкретные выплаты и балансы — передавай администратору.
+"""
+
+
+def support_kb(human=False):
+    rows = []
+    if not human:
+        rows.append([InlineKeyboardButton(text="👤 Позвать человека", callback_data="sup:human")])
+    rows.append([InlineKeyboardButton(text="✅ Завершить", callback_data="sup:end")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "menu:support")
+async def cb_support(call: CallbackQuery):
+    uid = call.from_user.id
+    support_sessions[uid] = {"history": [], "human": False, "last": 0.0,
+                             "day": utcnow().strftime("%Y-%m-%d"), "count": 0}
+    text = ("🆘 <b>Поддержка BobMod</b>\n─────────────\n"
+            "Напиши свой вопрос — сначала ответит ИИ-помощник, он знает всё о боте.\n"
+            "Если он не справится, позовёт администратора. "
+            "Или нажми «Позвать человека» / напиши «позови человека».")
+    try:
+        await call.message.edit_text(text, reply_markup=support_kb())
+    except TelegramBadRequest:
+        await call.message.answer(text, reply_markup=support_kb())
+    await call.answer()
+
+
+async def support_escalate(user, sess, reason: str):
+    sess["human"] = True
+    hist = "\n".join(f"{'👤' if r == 'user' else '🤖'} {esc(t[:300])}" for r, t in sess["history"][-8:])
+    await bot_ref.send_message(
+        owner_id,
+        f"🆘 <b>Запрос в поддержку</b> · {reason}\n"
+        f"👤 {_user_label(user.first_name, user.username, user.id)}\n🆔 <code>{user.id}</code>\n\n"
+        f"{hist or '<i>без истории</i>'}\n\n"
+        "<i>Ответь на это сообщение (reply) — ответ уйдёт пользователю.</i>")
+
+
+@router.callback_query(F.data.startswith("sup:"))
+async def cb_support_action(call: CallbackQuery):
+    uid = call.from_user.id
+    sess = support_sessions.get(uid)
+    if call.data == "sup:end" or not sess:
+        support_sessions.pop(uid, None)
+        await call.message.answer("✅ Обращение завершено. Если что — снова жми 🆘 Поддержка.",
+                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=[back_button()]))
+        await call.answer()
+        return
+    if not sess["human"]:
+        await support_escalate(call.from_user, sess, "пользователь позвал человека")
+        await call.message.answer("👤 Позвал администратора — он ответит здесь, в чате с ботом. "
+                                  "Можешь пока описать проблему подробнее.", reply_markup=support_kb(True))
+    await call.answer()
+
+
+@router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
+                F.func(lambda m: m.from_user and m.from_user.id in support_sessions and m.from_user.id != owner_id))
+async def support_input(message: Message):
+    uid = message.from_user.id
+    sess = support_sessions[uid]
+    text = message.text.strip()[:1500]
+    today = utcnow().strftime("%Y-%m-%d")
+    if sess["day"] != today:
+        sess.update(day=today, count=0)
+
+    if sess["human"]:
+        sess["history"].append(("user", text))
+        await bot_ref.send_message(
+            owner_id, f"💬 <b>Поддержка</b> · {_user_label(message.from_user.first_name, message.from_user.username, uid)}\n"
+                      f"🆔 <code>{uid}</code>\n\n{esc(text)}\n\n<i>Ответь reply на это сообщение.</i>")
+        await message.answer("📨 Передал администратору.", reply_markup=support_kb(True))
+        return
+
+    if HUMAN_RE.search(text):
+        sess["history"].append(("user", text))
+        await support_escalate(message.from_user, sess, "пользователь позвал человека")
+        await message.answer("👤 Позвал администратора — он ответит здесь. Можешь описать проблему подробнее.",
+                             reply_markup=support_kb(True))
+        return
+
+    now = time.monotonic()
+    if now - sess["last"] < SUPPORT_COOLDOWN:
+        await message.answer("⏳ Секунду, я ещё думаю над прошлым вопросом.")
+        return
+    if sess["count"] >= SUPPORT_DAILY_LIMIT:
+        await support_escalate(message.from_user, sess, "лимит ИИ на сегодня")
+        await message.answer("👤 Передал вопрос администратору — он ответит здесь.", reply_markup=support_kb(True))
+        return
+    sess["last"] = now
+    sess["count"] += 1
+    sess["history"].append(("user", text))
+
+    convo = "\n".join(f"{'Пользователь' if r == 'user' else 'Поддержка'}: {t}" for r, t in sess["history"][-10:])
+    try:
+        await bot_ref.send_chat_action(uid, "typing")
+        answer = await ask_ai(f"Диалог с пользователем:\n{convo}\n\nОтветь на последнее сообщение пользователя.",
+                              system_prompt=SUPPORT_PROMPT)
+    except Exception:
+        log.exception("support ai failed")
+        answer = ESCALATE_TAG
+    answer = (answer or "").strip()
+    escalate = ESCALATE_TAG in answer or not answer
+    answer = answer.replace(ESCALATE_TAG, "").strip()
+    if answer:
+        sess["history"].append(("bot", answer))
+        await message.answer(esc(answer), reply_markup=None if escalate else support_kb())
+    if escalate:
+        await support_escalate(message.from_user, sess, "ИИ не смог ответить")
+        await message.answer("👤 Позвал администратора — он ответит здесь, в чате с ботом.",
+                             reply_markup=support_kb(True))
+
+
+@router.message(F.chat.type == "private", F.reply_to_message,
+                F.func(lambda m: m.from_user and m.from_user.id == owner_id and m.reply_to_message.from_user
+                       and m.reply_to_message.from_user.is_bot
+                       and "🆔" in (m.reply_to_message.text or "") and "оддержк" in (m.reply_to_message.text or "")))
+async def support_owner_reply(message: Message):
+    mt = re.search(r"🆔\s*(\d+)", message.reply_to_message.text or "")
+    if not mt:
+        return
+    uid = int(mt.group(1))
+    try:
+        if message.text:
+            await bot_ref.send_message(uid, f"👤 <b>Администратор:</b>\n{esc(message.text)}",
+                                       reply_markup=support_kb(True) if uid in support_sessions else None)
+        else:
+            await message.copy_to(uid)
+        await message.answer("✅ Отправлено")
+    except Exception as e:
+        await message.answer(f"⚠️ Не удалось отправить: {esc(str(e)[:150])}")
 
 
 @router.message(F.chat.type == "private", ~F.text.startswith("/"))
@@ -7134,16 +7373,17 @@ def winter_menu_suffix() -> str:
 
 def winter_main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❄️ 🎰 Рулетка ❄️", callback_data="spin:start")],
-        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
+        [InlineKeyboardButton(text="❄️ Рулетка", callback_data="spin:start"),
          InlineKeyboardButton(text="💎 Premium", callback_data="menu:premium")],
-        [InlineKeyboardButton(text="🎁 Рефералка", callback_data="menu:ref"),
-         InlineKeyboardButton(text="⛄ Кликер", callback_data="menu:clicker")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
+         InlineKeyboardButton(text="🎁 Рефералка", callback_data="menu:ref")],
         [InlineKeyboardButton(text="🤖 Bob AI", callback_data="menu:ai"),
          InlineKeyboardButton(text="🎮 Игры с ИИ", callback_data="ag:menu")],
-        [InlineKeyboardButton(text="🎄 Мои игрушки", callback_data="toy:progress"),
+        [InlineKeyboardButton(text="⛄ Кликер", callback_data="menu:clicker"),
          InlineKeyboardButton(text="📣 Медиа", callback_data="menu:media")],
-        [InlineKeyboardButton(text="📖 Возможности", callback_data="menu:help")],
+        [InlineKeyboardButton(text="🎄 Мои игрушки", callback_data="toy:progress"),
+         InlineKeyboardButton(text="📖 Возможности", callback_data="menu:help")],
+        [InlineKeyboardButton(text="🆘 Поддержка", callback_data="menu:support")],
     ])
 
 
@@ -7516,6 +7756,7 @@ async def main():
     dp = Dispatcher()
     dp.include_router(router)
     setup_winter(bot_ref)
+    bot_ref.session.middleware(ButtonStyler())
 
     asyncio.create_task(update_all_business_names())
     asyncio.create_task(weekly_publish_loop())
