@@ -3003,7 +3003,8 @@ async def cb_support_action(call: CallbackQuery):
 
 
 @router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
-                F.func(lambda m: m.from_user and m.from_user.id in support_sessions and m.from_user.id != owner_id))
+                F.func(lambda m: m.from_user and m.from_user.id in support_sessions
+                       and not (m.from_user.id == owner_id and m.reply_to_message)))
 async def support_input(message: Message):
     uid = message.from_user.id
     sess = support_sessions[uid]
