@@ -36,6 +36,30 @@ except ImportError:
 
 # ============== CONFIG ==============
 load_dotenv()
+
+
+def ensure_ffmpeg():
+    """Если ffmpeg нет в системе — берём готовый бинарник из пакета imageio-ffmpeg (ставится через pip)."""
+    if shutil.which("ffmpeg"):
+        return
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ffbin")
+        os.makedirs(d, exist_ok=True)
+        link = os.path.join(d, "ffmpeg")
+        if not os.path.exists(link):
+            try:
+                os.symlink(exe, link)
+            except OSError:
+                shutil.copy(exe, link)
+        os.chmod(exe, 0o755)
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    except Exception as e:
+        print("ffmpeg не найден и не удалось подключить imageio-ffmpeg:", e)
+
+
+ensure_ffmpeg()
 api_token = os.getenv("API_TOKEN", "").strip()
 try:
     owner_id = int(os.getenv("OWNER_ID", "0"))
