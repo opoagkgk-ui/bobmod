@@ -5670,7 +5670,15 @@ def _ytdlp_audio(url: str, outdir: str) -> tuple[str, str]:
         path = ydl.prepare_filename(info)
         if has_ff:
             path = os.path.splitext(path)[0] + ".mp3"
-        return path, info.get("title", "") or "Аудио"
+        artist = info.get("artist") or info.get("creator")
+        track = info.get("track")
+        if artist and track:
+            return path, f"{artist.split(',')[0]} - {track}"
+        title = info.get("title", "") or "Аудио"
+        up = (info.get("uploader") or "").replace(" - Topic", "")
+        if up and not re.search(r" [-—–|] ", title) and "youtube" not in up.lower():
+            title = f"{up} - {title}"
+        return path, title
 
 
 async def _tikwm_audio(url: str, outdir: str) -> tuple[str, str]:
@@ -5711,6 +5719,17 @@ async def download_audio(url: str, outdir: str) -> tuple[str, str]:
     raise RuntimeError("Не удалось получить звук. " + " | ".join(errors)[:300])
 
 
+def _audio_meta(raw: str) -> dict:
+    """«Исполнитель - Трек (Official Video)» → title/performer для плеера Telegram."""
+    t = re.sub(r"\s*[\(\[](?:official|lyric|audio|video|клип|премьера|mv|hd|4k)[^\)\]]*[\)\]]", "",
+               raw or "", flags=re.I).strip()
+    for sep in (" - ", " — ", " – ", " | "):
+        if sep in t:
+            performer, title = t.split(sep, 1)
+            return {"performer": performer.strip()[:64], "title": title.strip()[:64]}
+    return {"performer": "BobMod", "title": (t or "Аудио")[:64]}
+
+
 async def fetch_and_send(bot: Bot, url: str, audio: bool, chat_id: int, bc, premium: bool):
     """Скачивает видео/звук и отправляет в чат (через бизнес-соединение, если оно есть)."""
     tmpdir = tempfile.mkdtemp(prefix="dl_")
@@ -5728,7 +5747,7 @@ async def fetch_and_send(bot: Bot, url: str, audio: bool, chat_id: int, bc, prem
         ext = os.path.splitext(filepath)[1].lower()
         kw = {"business_connection_id": bc} if bc else {}
         if audio and ext in (".mp3", ".m4a"):
-            await bot.send_audio(chat_id, f, caption=caption, **kw)
+            await bot.send_audio(chat_id, f, caption=caption, **_audio_meta(title), **kw)
         elif audio:
             await bot.send_document(chat_id, f, caption=caption, **kw)
         else:
