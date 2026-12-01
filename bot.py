@@ -7,6 +7,7 @@ import random
 import threading
 from types import SimpleNamespace
 import re
+import html as htmlmod
 import shutil
 import tempfile
 import time
@@ -2937,7 +2938,7 @@ SUPPORT_PROMPT = f"""Ты — ИИ-поддержка Telegram-бота BobMod (
 .tr en текст — перевод; ответом на сообщение — перевод придёт в личку с ботом
 .stt — ответом на голосовое или кружок: расшифровка в текст (только Premium). Язык по умолчанию русский, другой: .stt en
 .save — ответом на ссылку: скачать видео или звук
-.music название — найти песню: список из 10, нажимаешь номер — песня приходит в чат
+.music название или ссылка Spotify/Apple Music/Яндекс/Deezer — поиск на YouTube и SoundCloud, список из 10, нажимаешь номер — mp3 приходит в чат. Можно ответить .music на сообщение со ссылкой
 .circle — ответом на видео: сделать кружок
 .pub — ответом на фото/видео: выложить в свою историю. Срок и подпись: .pub 48 текст (6, 12, 24 или 48 часов). Нужно право «Управление историями»
 .fx 🎉 текст — сообщение с анимированным эффектом (эффекты 🔥 👍 👎 ❤️ 🎉 💩, только личные чаты)
@@ -5846,28 +5847,86 @@ def _fmt_dur(sec) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
-def _music_search(query: str) -> list[tuple[str, str, int]]:
+MUSIC_LINK_RE = re.compile(r"https?://(?:open\.spotify\.com|music\.apple\.com|music\.yandex\.\w+|"
+                           r"(?:www\.)?deezer\.com|link\.deezer\.com|vk\.com/audio|zvuk\.com)\S*", re.I)
+
+
+async def _music_link_query(url: str) -> str:
+    """Spotify / Apple Music / Яндекс / Deezer: достаём «исполнитель — трек» из страницы."""
+    async with httpx.AsyncClient(timeout=15, follow_redirects=True,
+                                 headers={"User-Agent": "Mozilla/5.0 (compatible; TelegramBot)"}) as c:
+        if "spotify.com" in url:
+            try:
+                r = await c.get("https://open.spotify.com/oembed", params={"url": url})
+                t = r.json().get("title")
+            except Exception:
+                t = None
+        else:
+            t = None
+        r = await c.get(url)
+        html = r.text
+    def meta(name):
+        m = re.search(r'<meta[^>]+(?:property|name)=["\']%s["\'][^>]+content=["\']([^"\']+)' % re.escape(name), html)
+        return htmlmod.unescape(m.group(1)).strip() if m else ""
+    title = meta("og:title") or t or ""
+    desc = meta("og:description")
+    artist = meta("music:musician_description") or ""
+    if not artist and desc and "spotify" in url:
+        artist = desc.split("·")[0].strip()        # «Исполнитель · Альбом · Song · 2020»
+    q = f"{artist} {title}".strip() if artist and artist.lower() not in title.lower() else title
+    q = re.sub(r"\s*[-|–]\s*(Spotify|Apple Music|Яндекс Музыка|Deezer|Звук).*$", "", q, flags=re.I)
+    return q[:120]
+
+
+def _search_platform(prefix: str, query: str, n: int, tag: str) -> list[tuple[str, str, int, str]]:
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch15:{query}", download=False)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"{prefix}{n}:{query}", download=False)
+    except Exception as e:
+        log.warning("music search %s: %s", prefix, e)
+        return []
     out = []
     for e in info.get("entries") or []:
-        dur = e.get("duration") or 0
-        if not e.get("id") or (dur and dur > 15 * 60):
+        dur = int(e.get("duration") or 0)
+        url = e.get("url") or e.get("webpage_url")
+        if prefix == "ytsearch" and e.get("id"):
+            url = f"https://www.youtube.com/watch?v={e['id']}"
+        if not url or (dur and dur > 15 * 60):
             continue
         title = e.get("title") or "Без названия"
-        out.append((f"https://www.youtube.com/watch?v={e['id']}", title, int(dur or 0)))
-        if len(out) == 10:
-            break
+        up = e.get("uploader") or ""
+        if tag == "☁️" and up and up.lower() not in title.lower():
+            title = f"{up} — {title}"
+        out.append((url, title, dur, tag))
     return out
+
+
+def _music_search(query: str) -> list[tuple[str, str, int, str]]:
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(2) as ex:
+        yt = ex.submit(_search_platform, "ytsearch", query, 8, "▶️")
+        sc = ex.submit(_search_platform, "scsearch", query, 6, "☁️")
+        yt, sc = yt.result(), sc.result()
+    # чередуем площадки: YouTube, SoundCloud, YouTube…
+    out, seen = [], set()
+    for i in range(max(len(yt), len(sc))):
+        for lst in (yt, sc):
+            if i < len(lst):
+                key = re.sub(r"\W+", "", lst[i][1].lower())[:40]
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(lst[i])
+    return out[:10]
 
 
 def _music_text(query: str, items) -> str:
     lines = [f"🎵 <b>Результаты по запросу:</b> {esc(query)}\n"]
-    for i, (_, title, dur) in enumerate(items, 1):
+    for i, (_, title, dur, tag) in enumerate(items, 1):
         d = _fmt_dur(dur)
-        lines.append(f"<b>{i}.</b> {esc(title[:70])}" + (f"  <i>{d}</i>" if d else ""))
-    lines.append("\n<i>Нажми на номер — песня скачается и придёт сюда.</i>")
+        lines.append(f"<b>{i}.</b> {tag} {esc(title[:70])}" + (f"  <i>{d}</i>" if d else ""))
+    lines.append("\n▶️ YouTube · ☁️ SoundCloud\n<i>Нажми на номер — песня скачается и придёт сюда.</i>")
     return "\n".join(lines)
 
 
@@ -5894,13 +5953,27 @@ async def business_music(message: Message, bot: Bot):
         except Exception:
             pass
 
+    if not query and message.reply_to_message:
+        query = (message.reply_to_message.text or "").strip()[:200]
     if not query:
-        await edit("⚠️ Напиши название: <code>.music Кино Группа крови</code>")
+        await edit("⚠️ Напиши название или ссылку: <code>.music Кино Группа крови</code>")
         return
     if not YTDLP_OK:
         await edit("⚠️ Поиск музыки сейчас недоступен.")
         return
-    await edit(f"🔎 <i>Ищу «{esc(query)}»…</i>")
+    lm = MUSIC_LINK_RE.search(query) or (MUSIC_LINK_RE.search(message.reply_to_message.text or "")
+                                         if message.reply_to_message else None)
+    if lm:
+        await edit("🔗 <i>Определяю трек по ссылке…</i>")
+        try:
+            query = await _music_link_query(lm.group(0))
+        except Exception as e:
+            log.warning("music link: %s", e)
+            query = ""
+        if not query:
+            await edit("⚠️ Не смог определить трек по ссылке. Напиши название: <code>.music исполнитель трек</code>")
+            return
+    await edit(f"🔎 <i>Ищу «{esc(query)}» на YouTube и SoundCloud…</i>")
     try:
         items = await asyncio.get_running_loop().run_in_executor(None, _music_search, query)
     except Exception as e:
@@ -5955,7 +6028,7 @@ async def cb_music(call: CallbackQuery, bot: Bot):
         await call.answer()
         return
     try:
-        url, title, _ = item["items"][int(idx)]
+        url, title, _, _ = item["items"][int(idx)]
     except (ValueError, IndexError):
         await call.answer()
         return
