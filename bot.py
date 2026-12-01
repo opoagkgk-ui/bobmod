@@ -1498,6 +1498,7 @@ async def cmd_help(message: Message):
         "<b>Команды в бизнес-чатах:</b>\n"
         "<code>.ai вопрос</code> — запрос к ИИ\n"
         "<code>.save</code> (ответом на ссылку) — выбор: видео или звук\n"
+        "<code>.music название</code> — найти и скачать песню\n"
         "<code>.circle</code> (ответом на видео) — сделать кружок\n"
         "<code>.pub</code> (ответом на фото/видео) — выложить историю\n"
         "<code>.fx 🎉 текст</code> — сообщение с анимацией\n"
@@ -2025,7 +2026,7 @@ async def cb_help(call: CallbackQuery):
     text = (
         "<b><tg-emoji emoji-id='5445094086862205639'>📖</tg-emoji> Возможности бота</b>\n─────────────\n"
         "<b>В бизнес-чатах:</b>\n"
-        "<code>.ai</code> · <code>.save</code> · <code>.circle</code> · <code>.pub</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
+        "<code>.ai</code> · <code>.save</code> · <code>.music</code> · <code>.circle</code> · <code>.pub</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
         "<code>.whois</code> · <code>.typing</code> · <code>.mute</code>\n"
         "<code>.nomute</code> · <code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>\n\n"
         "<b><tg-emoji emoji-id='5445223416917422632'>💎</tg-emoji> Premium:</b>\n"
@@ -2936,6 +2937,7 @@ SUPPORT_PROMPT = f"""Ты — ИИ-поддержка Telegram-бота BobMod (
 .tr en текст — перевод; ответом на сообщение — перевод придёт в личку с ботом
 .stt — ответом на голосовое или кружок: расшифровка в текст (только Premium). Язык по умолчанию русский, другой: .stt en
 .save — ответом на ссылку: скачать видео или звук
+.music название — найти песню: список из 10, нажимаешь номер — песня приходит в чат
 .circle — ответом на видео: сделать кружок
 .pub — ответом на фото/видео: выложить в свою историю. Срок и подпись: .pub 48 текст (6, 12, 24 или 48 часов). Нужно право «Управление историями»
 .fx 🎉 текст — сообщение с анимированным эффектом (эффекты 🔥 👍 👎 ❤️ 🎉 💩, только личные чаты)
@@ -5830,6 +5832,160 @@ async def business_save(message: Message, bot: Bot):
                 business_connection_id=bc)
         except Exception:
             pass
+
+
+# ---------- .music: поиск песни по названию, выбор из 10 ----------
+music_pending = {}   # token -> {"owner","chat","bc","items":[(url,title,dur)],"ts","busy"}
+
+
+def _fmt_dur(sec) -> str:
+    try:
+        sec = int(sec)
+    except (TypeError, ValueError):
+        return ""
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def _music_search(query: str) -> list[tuple[str, str, int]]:
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch15:{query}", download=False)
+    out = []
+    for e in info.get("entries") or []:
+        dur = e.get("duration") or 0
+        if not e.get("id") or (dur and dur > 15 * 60):
+            continue
+        title = e.get("title") or "Без названия"
+        out.append((f"https://www.youtube.com/watch?v={e['id']}", title, int(dur or 0)))
+        if len(out) == 10:
+            break
+    return out
+
+
+def _music_text(query: str, items) -> str:
+    lines = [f"🎵 <b>Результаты по запросу:</b> {esc(query)}\n"]
+    for i, (_, title, dur) in enumerate(items, 1):
+        d = _fmt_dur(dur)
+        lines.append(f"<b>{i}.</b> {esc(title[:70])}" + (f"  <i>{d}</i>" if d else ""))
+    lines.append("\n<i>Нажми на номер — песня скачается и придёт сюда.</i>")
+    return "\n".join(lines)
+
+
+def _music_kb(token: str, n: int) -> InlineKeyboardMarkup:
+    nums = [InlineKeyboardButton(text=str(i), callback_data=f"mus:{token}:{i - 1}") for i in range(1, n + 1)]
+    rows = [nums[i:i + 5] for i in range(0, len(nums), 5)]
+    rows.append([InlineKeyboardButton(text="✖️ Закрыть", callback_data=f"mus:{token}:x")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.business_message(F.text.regexp(r"^\.music(\s+.*)?$", flags=re.S | re.I))
+async def business_music(message: Message, bot: Bot):
+    owner_uid = await _check_owner_command(message)
+    if not owner_uid:
+        return
+    await save_business_message(message, owner_uid)
+    bc = message.business_connection_id
+    query = message.text[6:].strip()[:120]
+
+    async def edit(t):
+        try:
+            await bot.edit_message_text(chat_id=message.chat.id, message_id=message.message_id,
+                                        text=t, business_connection_id=bc)
+        except Exception:
+            pass
+
+    if not query:
+        await edit("⚠️ Напиши название: <code>.music Кино Группа крови</code>")
+        return
+    if not YTDLP_OK:
+        await edit("⚠️ Поиск музыки сейчас недоступен.")
+        return
+    await edit(f"🔎 <i>Ищу «{esc(query)}»…</i>")
+    try:
+        items = await asyncio.get_running_loop().run_in_executor(None, _music_search, query)
+    except Exception as e:
+        log.warning("music search: %s", e)
+        items = []
+    if not items:
+        await edit(f"😕 Ничего не нашёл по запросу «{esc(query)}».")
+        return
+
+    now = time.time()
+    for k in [k for k, v in music_pending.items() if now - v["ts"] > 3600]:
+        music_pending.pop(k, None)
+    token = f"{random.getrandbits(40):010x}"
+    music_pending[token] = {"owner": owner_uid, "chat": message.chat.id, "bc": bc,
+                            "items": items, "ts": now, "busy": False, "query": query}
+    try:
+        await bot.send_message(message.chat.id, _music_text(query, items),
+                               reply_markup=_music_kb(token, len(items)), business_connection_id=bc)
+        await bot.delete_business_messages(business_connection_id=bc, message_ids=[message.message_id])
+    except Exception as e:
+        log.warning("music list: %s", e)
+        music_pending.pop(token, None)
+        await edit("⚠️ Не удалось показать список. Попробуй ещё раз.")
+
+
+@router.callback_query(F.data.startswith("mus:"))
+async def cb_music(call: CallbackQuery, bot: Bot):
+    try:
+        _, token, idx = call.data.split(":")
+    except ValueError:
+        await call.answer()
+        return
+    item = music_pending.get(token)
+    if not item:
+        await call.answer("Список устарел — найди заново через .music", show_alert=True)
+        return
+    uid = call.from_user.id
+    if uid not in (item["owner"], item["chat"]):
+        await call.answer()
+        return
+    if uid == item["owner"] and not await require_sub(call):
+        return
+    bc = item["bc"]
+
+    if idx == "x":
+        music_pending.pop(token, None)
+        try:
+            await bot.delete_business_messages(business_connection_id=bc,
+                                               message_ids=[call.message.message_id])
+        except Exception:
+            pass
+        await call.answer()
+        return
+    try:
+        url, title, _ = item["items"][int(idx)]
+    except (ValueError, IndexError):
+        await call.answer()
+        return
+    if item["busy"]:
+        await call.answer("Уже скачиваю…")
+        return
+    item["busy"] = True
+    await call.answer(f"⏳ Скачиваю: {title[:50]}")
+    try:
+        await call.message.edit_text(f"⏳ <i>Скачиваю «{esc(title[:70])}»…</i>")
+    except Exception:
+        pass
+    try:
+        await fetch_and_send(bot, url, True, item["chat"], bc, await is_premium(item["owner"]))
+        music_pending.pop(token, None)
+        try:
+            await bot.delete_business_messages(business_connection_id=bc,
+                                               message_ids=[call.message.message_id])
+        except Exception:
+            pass
+    except Exception as e:
+        log.error("music download: %s", e)
+        try:
+            await call.message.edit_text(
+                _music_text(item["query"], item["items"]) + f"\n\n⚠️ Не удалось скачать: <code>{esc(str(e)[:150])}</code>",
+                reply_markup=_music_kb(token, len(item["items"])))
+        except Exception:
+            pass
+    finally:
+        item["busy"] = False
 
 
 # ============================================================
