@@ -6213,6 +6213,7 @@ async def cmd_spy(message: Message):
 # ============================================================
 PUB_PERIODS = {6: 6 * 3600, 12: 12 * 3600, 24: 86400, 48: 2 * 86400}
 PUB_MAX_MB = 20
+pub_pending = {}   # token -> параметры публикации, ждущие выбора «Публикация / История»
 
 
 def _story_photo_bytes(src_path: str) -> bytes:
@@ -6255,7 +6256,7 @@ async def _story_video_file(src: str, dst: str):
 
 PUB_HELP = (
     "📸 <b>.pub</b> — выложить историю\n"
-    "Ответь на фото или видео: <code>.pub</code>\n"
+    "Ответь на фото или видео: <code>.pub</code>, потом выбери «Публикация» (остаётся в профиле) или «История»\n"
     "Срок и подпись: <code>.pub 48 Всем привет!</code> (6, 12, 24 или 48 ч)"
 )
 
@@ -6316,39 +6317,105 @@ async def business_pub(message: Message, bot: Bot):
         await edit("⚠️ На сервере не установлен <code>ffmpeg</code> — видео выложить не получится.")
         return
 
-    await edit("📸 <i>Готовлю историю…</i>")
+    # Спрашиваем, как выложить: обычной историей или публикацией (остаётся в профиле)
+    now = time.time()
+    for k in [k for k, v in pub_pending.items() if now - v["ts"] > 1800]:
+        pub_pending.pop(k, None)
+    token = f"{random.getrandbits(40):010x}"
+    pub_pending[token] = {"owner": owner_uid, "bc": bc, "chat": chat_id, "ts": now, "period": period,
+                          "caption": caption, "file_id": media.file_id, "is_photo": bool(photo),
+                          "cmd_id": None if is_caption_cmd else message.message_id, "busy": False}
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📌 Публикация", callback_data=f"pub:{token}:post"),
+         InlineKeyboardButton(text="📸 История", callback_data=f"pub:{token}:story")],
+        [InlineKeyboardButton(text="✖️ Отмена", callback_data=f"pub:{token}:x")]])
+    try:
+        await bot.send_message(
+            chat_id, "<b>Как хотите выложить?</b>\n\n"
+                     "📌 <b>Публикация</b> — история, которая останется в профиле и после окончания срока\n"
+                     f"📸 <b>История</b> — обычная, исчезнет через {period // 3600} ч",
+            reply_markup=kb, business_connection_id=bc)
+        if not is_caption_cmd:
+            await bot.delete_business_messages(business_connection_id=bc, message_ids=[message.message_id])
+    except Exception as e:
+        log.warning("pub prompt: %s", e)
+        pub_pending.pop(token, None)
+        await edit("⚠️ Не удалось показать выбор. Попробуй ещё раз.")
+
+
+@router.callback_query(F.data.startswith("pub:"))
+async def cb_pub(call: CallbackQuery, bot: Bot):
+    try:
+        _, token, choice = call.data.split(":")
+    except ValueError:
+        await call.answer()
+        return
+    pend = pub_pending.get(token)
+    if not pend:
+        await call.answer("Запрос устарел, повтори .pub", show_alert=True)
+        return
+    if call.from_user.id != pend["owner"]:
+        await call.answer()
+        return
+    bc = pend["bc"]
+
+    async def say(text):
+        try:
+            await call.message.edit_text(text)
+        except Exception:
+            pass
+
+    async def drop():
+        try:
+            await bot.delete_business_messages(business_connection_id=bc, message_ids=[call.message.message_id])
+        except Exception:
+            pass
+
+    if choice == "x":
+        pub_pending.pop(token, None)
+        await drop()
+        await call.answer()
+        return
+    if pend["busy"]:
+        await call.answer("Уже готовлю…")
+        return
+    pend["busy"] = True
+    to_profile = choice == "post"
+    await call.answer()
+    await say("📸 <i>Готовлю…</i>")
     from aiogram.types import InputStoryContentPhoto, InputStoryContentVideo
     tmpdir = tempfile.mkdtemp(prefix="pub_")
     try:
+        if not pend["is_photo"] and not shutil.which("ffmpeg"):
+            raise RuntimeError("ffmpeg не установлен")
         src = os.path.join(tmpdir, "in")
-        await bot.download(media.file_id, destination=src)
-        if photo:
+        await bot.download(pend["file_id"], destination=src)
+        if pend["is_photo"]:
             data = await asyncio.to_thread(_story_photo_bytes, src)
             content = InputStoryContentPhoto(photo=BufferedInputFile(data, "story.jpg"))
         else:
             dst = os.path.join(tmpdir, "story.mp4")
             await _story_video_file(src, dst)
             content = InputStoryContentVideo(video=FSInputFile(dst))
-        await bot.post_story(business_connection_id=bc, content=content, active_period=period,
-                             caption=caption)
-        hours = period // 3600
-        await edit(f"✅ История опубликована на <b>{hours} ч</b>")
-        if not is_caption_cmd:
-            await asyncio.sleep(3)
-            try:
-                await bot.delete_business_messages(business_connection_id=bc,
-                                                   message_ids=[message.message_id])
-            except Exception:
-                pass
+        kwargs = {"post_to_chat_page": True} if to_profile else {}
+        await bot.post_story(business_connection_id=bc, content=content, active_period=pend["period"],
+                             caption=pend["caption"], **kwargs)
+        pub_pending.pop(token, None)
+        hours = pend["period"] // 3600
+        await say(f"✅ Публикация добавлена в профиль, активна <b>{hours} ч</b>" if to_profile
+                  else f"✅ История опубликована на <b>{hours} ч</b>")
+        await asyncio.sleep(3)
+        await drop()
     except Exception as e:
+        pend["busy"] = False
         err = str(e)
         log.error("pub failed: %s", err)
         if "right" in err.lower() or "STORIES" in err.upper() or "forbidden" in err.lower():
-            await edit("⚠️ У бота нет права на истории.\n"
-                       "Настройки → Telegram для бизнеса → Чат-боты → BobMod → "
-                       "включи <b>«Управление историями»</b>.")
+            await say("⚠️ У бота нет права на истории.\n"
+                      "Настройки → Telegram для бизнеса → Чат-боты → BobMod → "
+                      "включи <b>«Управление историями»</b>.")
         else:
-            await edit(f"⚠️ Не удалось: <code>{esc(err[:200])}</code>")
+            await say(f"⚠️ Не удалось: <code>{esc(err[:200])}</code>")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
