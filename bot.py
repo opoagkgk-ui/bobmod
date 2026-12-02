@@ -397,13 +397,6 @@ async def init_db():
             user_id INTEGER NOT NULL, spot TEXT NOT NULL, found_at TEXT,
             PRIMARY KEY (user_id, spot)
         )""",
-        """CREATE TABLE IF NOT EXISTS peer_profiles (
-            owner_id INTEGER NOT NULL, peer_id INTEGER NOT NULL,
-            first_name TEXT, last_name TEXT, username TEXT,
-            photo_uid TEXT, photo_file_id TEXT, photo_checked TEXT, last_seen TEXT,
-            PRIMARY KEY (owner_id, peer_id)
-        )""",
-        "CREATE TABLE IF NOT EXISTS spy_off (user_id INTEGER PRIMARY KEY)",
         """CREATE TABLE IF NOT EXISTS media (
             user_id INTEGER PRIMARY KEY, status TEXT NOT NULL, platform TEXT, link TEXT,
             subs INTEGER, about TEXT, agreed_at TEXT, created_at TEXT, approved_at TEXT,
@@ -1504,7 +1497,6 @@ async def cmd_help(message: Message):
         "<code>.circle</code> (ответом на видео) — сделать кружок\n"
         "<code>.pub</code> (ответом на фото/видео) — выложить историю\n"
         "<code>.fx 🎉 текст</code> — сообщение с анимацией\n"
-        "/spy — слежка за сменой имени и аватарки собеседников\n"
         "<i>Автопредложение скачать по ссылке включается в настройках</i>\n"
         "<code>.anim текст</code> — анимация текста\n"
         "<code>.qr текст</code> — QR-код\n"
@@ -2931,7 +2923,6 @@ SUPPORT_PROMPT = f"""Ты — ИИ-поддержка Telegram-бота BobMod (
 ЧТО БОТ ДЕЛАЕТ САМ
 - Сохраняет удалённые и изменённые сообщения собеседников и присылает их в личку с ботом (было/стало).
 - Сохраняет одноразовые фото и видео. Режимы сохранения медиа в Настройках: ответ точкой «.» на медиа / любой ответ / выключено.
-- Слежка за профилем: сообщает, когда собеседник сменил имя, юзернейм или аватарку (аватарки проверяются примерно раз в 3 часа). Включить/выключить: /spy.
 - Предлагает скачать видео, если в чате прислали ссылку (можно выключить в Настройках).
 
 КОМАНДЫ В ЧАТАХ (пишутся в любой личной переписке с точкой)
@@ -6069,146 +6060,6 @@ async def cb_music(call: CallbackQuery, bot: Bot):
 
 
 # ============================================================
-# 👀 СЛЕЖКА ЗА ПРОФИЛЕМ СОБЕСЕДНИКОВ
-# ============================================================
-SPY_PHOTO_CHECK_SECONDS = 3 * 3600   # как часто проверять аватарку одного собеседника
-SPY_ACTIVE_DAYS = 14                 # фоновая проверка только для недавних собеседников
-
-
-async def spy_enabled(owner_uid: int) -> bool:
-    row = await db_fetchone("SELECT 1 FROM spy_off WHERE user_id=?", (owner_uid,))
-    return row is None
-
-
-async def _peer_photo(peer_id: int):
-    """(unique_id, file_id) текущей аватарки или (None, None)."""
-    try:
-        res = await bot_ref.get_user_profile_photos(peer_id, limit=1)
-        if res and res.photos:
-            p = res.photos[0][-1]
-            return p.file_unique_id, p.file_id
-    except Exception:
-        pass
-    return None, None
-
-
-def _peer_title(first, last, username, peer_id):
-    name = " ".join(x for x in (first, last) if x) or f"id{peer_id}"
-    tail = f" (@{esc(username)})" if username else ""
-    return f"<b>{esc(name)}</b>{tail}"
-
-
-async def _spy_notify(owner_uid: int, text: str, photos: list | None = None):
-    try:
-        if photos:
-            from aiogram.types import InputMediaPhoto
-            media = [InputMediaPhoto(media=fid) for fid in photos if fid]
-            if len(media) >= 2:
-                media[0].caption = text
-                await bot_ref.send_media_group(owner_uid, media)
-                return
-            if media:
-                await bot_ref.send_photo(owner_uid, media[0].media, caption=text)
-                return
-        await bot_ref.send_message(owner_uid, text)
-    except Exception as e:
-        log.warning("spy notify %s: %s", owner_uid, e)
-
-
-async def spy_check_peer(owner_uid: int, peer_id: int, first=None, last=None, username=None,
-                         force_photo=False):
-    """Сравнивает профиль собеседника с сохранённым и сообщает владельцу об изменениях."""
-    if peer_id == owner_uid or not await spy_enabled(owner_uid):
-        return
-    row = await db_fetchone(
-        "SELECT first_name, last_name, username, photo_uid, photo_file_id, photo_checked "
-        "FROM peer_profiles WHERE owner_id=? AND peer_id=?", (owner_uid, peer_id))
-    now = utcnow()
-    have_names = first is not None
-    if row is None:
-        uid_, fid = await _peer_photo(peer_id)
-        await db_execute(
-            "INSERT OR IGNORE INTO peer_profiles(owner_id, peer_id, first_name, last_name, username, "
-            "photo_uid, photo_file_id, photo_checked, last_seen) VALUES(?,?,?,?,?,?,?,?,?)",
-            (owner_uid, peer_id, first or "", last or "", username or "", uid_ or "", fid or "",
-             now.isoformat(), now.isoformat()))
-        return  # первая встреча — запоминаем, не уведомляем
-
-    old_first, old_last, old_user, old_puid, old_pfid, checked = row
-    who = _peer_title(first if have_names else old_first, last if have_names else old_last,
-                      username if have_names else old_user, peer_id)
-
-    if have_names:
-        changes = []
-        if (first or "", last or "") != (old_first or "", old_last or ""):
-            old_n = " ".join(x for x in (old_first, old_last) if x) or "—"
-            new_n = " ".join(x for x in (first, last) if x) or "—"
-            changes.append(f"✏️ Имя: <s>{esc(old_n)}</s> → <b>{esc(new_n)}</b>")
-        if (username or "") != (old_user or ""):
-            changes.append(f"🔗 Юзернейм: <s>{'@' + esc(old_user) if old_user else '—'}</s> → "
-                           f"<b>{'@' + esc(username) if username else '—'}</b>")
-        if changes:
-            await _spy_notify(owner_uid, f"👀 {who} изменил(а) профиль\n\n" + "\n".join(changes))
-        await db_execute(
-            "UPDATE peer_profiles SET first_name=?, last_name=?, username=?, last_seen=? "
-            "WHERE owner_id=? AND peer_id=?",
-            (first or "", last or "", username or "", now.isoformat(), owner_uid, peer_id))
-
-    try:
-        last_check = datetime.fromisoformat(checked) if checked else None
-    except ValueError:
-        last_check = None
-    if not force_photo and last_check and (now - last_check).total_seconds() < SPY_PHOTO_CHECK_SECONDS:
-        return
-    new_puid, new_pfid = await _peer_photo(peer_id)
-    await db_execute(
-        "UPDATE peer_profiles SET photo_uid=?, photo_file_id=?, photo_checked=? WHERE owner_id=? AND peer_id=?",
-        (new_puid or "", new_pfid or "", now.isoformat(), owner_uid, peer_id))
-    if (new_puid or "") == (old_puid or ""):
-        return
-    if new_puid and old_puid:
-        await _spy_notify(owner_uid, f"🖼 {who} сменил(а) аватарку\n<i>Слева — старая, справа — новая</i>",
-                          [old_pfid, new_pfid])
-    elif new_puid:
-        await _spy_notify(owner_uid, f"🖼 {who} поставил(а) аватарку", [new_pfid])
-    else:
-        await _spy_notify(owner_uid, f"🫥 {who} удалил(а) аватарку или скрыл(а) её\n<i>Последняя известная:</i>",
-                          [old_pfid])
-
-
-async def spy_loop():
-    """Фоном проверяет аватарки недавних собеседников, даже если они не пишут."""
-    await asyncio.sleep(120)
-    while True:
-        try:
-            cutoff = (utcnow() - timedelta(days=SPY_ACTIVE_DAYS)).isoformat()
-            stale = (utcnow() - timedelta(seconds=SPY_PHOTO_CHECK_SECONDS)).isoformat()
-            rows = await db_fetchall(
-                "SELECT owner_id, peer_id FROM peer_profiles WHERE last_seen >= ? "
-                "AND (photo_checked IS NULL OR photo_checked < ?) LIMIT 300", (cutoff, stale))
-            for owner_uid, peer_id in rows or []:
-                await spy_check_peer(owner_uid, peer_id, force_photo=True)
-                await asyncio.sleep(0.3)
-        except Exception:
-            log.exception("spy loop error")
-        await asyncio.sleep(600)
-
-
-@router.message(Command("spy"), F.chat.type == "private")
-async def cmd_spy(message: Message):
-    uid = message.from_user.id
-    if await spy_enabled(uid):
-        await db_execute("INSERT OR IGNORE INTO spy_off(user_id) VALUES(?)", (uid,))
-        await message.answer("🙈 Слежка за профилями собеседников <b>выключена</b>.\nВключить снова: /spy")
-    else:
-        await db_execute("DELETE FROM spy_off WHERE user_id=?", (uid,))
-        await message.answer(
-            "👀 Слежка <b>включена</b>.\n\n"
-            "Я сообщу, когда собеседник сменит имя, юзернейм или аватарку. "
-            "Аватарки проверяю примерно раз в 3 часа.\nВыключить: /spy")
-
-
-# ============================================================
 # 📸 .pub — ИСТОРИЯ ЧЕРЕЗ БОТА
 # ============================================================
 PUB_PERIODS = {6: 6 * 3600, 12: 12 * 3600, 24: 86400, 48: 2 * 86400}
@@ -7533,14 +7384,6 @@ async def business_message_handler(message: Message, bot: Bot):
         await strike_on_message(message, owner_uid)
     except Exception:
         log.exception("strike hook failed")
-
-    if sender.id != owner_uid and not sender.is_bot:
-        try:
-            await spy_check_peer(owner_uid, sender.id, sender.first_name or "",
-                                 sender.last_name or "", sender.username or "")
-        except Exception:
-            log.exception("spy hook failed")
-
     try:
         await offer_link_download(message, owner_uid, bot)
     except Exception:
@@ -8386,7 +8229,6 @@ async def main():
     asyncio.create_task(weekly_publish_loop())
     asyncio.create_task(strike_reminder_loop())
     asyncio.create_task(winter_flush_loop())
-    asyncio.create_task(spy_loop())
     asyncio.create_task(media_overdue_loop())
     asyncio.create_task(winter_contest_loop())
 
