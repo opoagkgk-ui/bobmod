@@ -7,6 +7,7 @@ import random
 import threading
 from types import SimpleNamespace
 import re
+from aiogram.exceptions import TelegramRetryAfter
 import html as htmlmod
 import shutil
 import tempfile
@@ -2938,7 +2939,9 @@ SUPPORT_PROMPT = f"""Ты — ИИ-поддержка Telegram-бота BobMod (
 .tr en текст — перевод; ответом на сообщение — перевод придёт в личку с ботом
 .stt — ответом на голосовое или кружок: расшифровка в текст (только Premium). Язык по умолчанию русский, другой: .stt en
 .save — ответом на ссылку: скачать видео или звук
-.music название или ссылка Spotify/Apple Music/Яндекс/Deezer — поиск на YouTube и SoundCloud, список из 10, нажимаешь номер — mp3 приходит в чат. Можно ответить .music на сообщение со ссылкой
+.love [текст] — анимация сердца
+.wordle — слово дня или своё слово (вдвоём)
+.music название или ссылка Spotify/Apple Music/Яндекс/Deezer — поиск на SoundCloud, список из 10, нажимаешь номер — mp3 приходит в чат. Можно ответить .music на сообщение со ссылкой
 .circle — ответом на видео: сделать кружок
 .pub — ответом на фото/видео: выложить в свою историю. Срок и подпись: .pub 48 текст (6, 12, 24 или 48 часов). Нужно право «Управление историями»
 .fx 🎉 текст — сообщение с анимированным эффектом (эффекты 🔥 👍 👎 ❤️ 🎉 💩, только личные чаты)
@@ -5922,22 +5925,7 @@ def _search_platform(prefix: str, query: str, n: int, tag: str) -> list[tuple[st
 
 
 def _music_search(query: str) -> list[tuple[str, str, int, str]]:
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(2) as ex:
-        yt = ex.submit(_search_platform, "ytsearch", query, 8, "▶️")
-        sc = ex.submit(_search_platform, "scsearch", query, 6, "☁️")
-        yt, sc = yt.result(), sc.result()
-    # чередуем площадки: YouTube, SoundCloud, YouTube…
-    out, seen = [], set()
-    for i in range(max(len(yt), len(sc))):
-        for lst in (yt, sc):
-            if i < len(lst):
-                key = re.sub(r"\W+", "", lst[i][1].lower())[:40]
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append(lst[i])
-    return out[:10]
+    return _search_platform("scsearch", query, 10, "☁️")[:10]
 
 
 def _music_text(query: str, items) -> str:
@@ -5945,7 +5933,7 @@ def _music_text(query: str, items) -> str:
     for i, (_, title, dur, tag) in enumerate(items, 1):
         d = _fmt_dur(dur)
         lines.append(f"<b>{i}.</b> {tag} {esc(title[:70])}" + (f"  <i>{d}</i>" if d else ""))
-    lines.append("\n▶️ YouTube · ☁️ SoundCloud\n<i>Нажми на номер — песня скачается и придёт сюда.</i>")
+    lines.append("\n☁️ SoundCloud\n<i>Нажми на номер — песня скачается и придёт сюда.</i>")
     return "\n".join(lines)
 
 
@@ -5992,7 +5980,7 @@ async def business_music(message: Message, bot: Bot):
         if not query:
             await edit("⚠️ Не смог определить трек по ссылке. Напиши название: <code>.music исполнитель трек</code>")
             return
-    await edit(f"🔎 <i>Ищу «{esc(query)}» на YouTube и SoundCloud…</i>")
+    await edit(f"🔎 <i>Ищу «{esc(query)}» на SoundCloud…</i>")
     try:
         items = await asyncio.get_running_loop().run_in_executor(None, _music_search, query)
     except Exception as e:
@@ -7129,6 +7117,8 @@ async def business_commands(message: Message, bot: Bot):
                                           callback_data=f"game:roulette:{chat_id}:{bc}")],
                     [InlineKeyboardButton(text="⭕❌ Крестики-нолики",
                                           callback_data=f"game:ttt:{chat_id}:{bc}")],
+                    [InlineKeyboardButton(text="🪨✂️📄 Камень-ножницы-бумага",
+                                          callback_data=f"game:rps:{chat_id}:{bc}")],
                     [InlineKeyboardButton(text="🎲 Угадай число",
                                           callback_data=f"game:guess:{chat_id}:{bc}")],
                 ])
@@ -7167,6 +7157,296 @@ async def guess_input(message: Message):
         await message.answer("⬆️ Больше")
     else:
         await message.answer("⬇️ Меньше")
+
+
+# ============================================================
+# 🎮 КНБ · 💘 .love · 🔤 .wordle
+# ============================================================
+RPS = {"r": "🪨 Камень", "s": "✂️ Ножницы", "p": "📄 Бумага"}
+RPS_BEATS = {"r": "s", "s": "p", "p": "r"}
+rps_games: dict = {}          # (chat_id, mid) -> {"owner", "opp", "picks": {uid: c}}
+
+
+def rps_kb(chat_id, mid):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=v.split()[0], callback_data=f"rps:{chat_id}:{mid}:{k}") for k, v in RPS.items()]])
+
+
+def rps_text(game):
+    st = lambda uid: "✅ выбрал" if uid and uid in game["picks"] else "🤔 думает"
+    return ("🪨✂️📄 <b>Камень-ножницы-бумага</b>\n─────────────\n"
+            f"Игрок 1: {st(game['owner'])}\nИгрок 2: {st(game['opp']) if game['opp'] else '⏳ ждём соперника'}\n\n"
+            "<i>Выбор скрыт, пока не походят оба.</i>")
+
+
+@router.callback_query(F.data.startswith("rps:"))
+async def rps_pick(call: CallbackQuery):
+    try:
+        _, chat_id, mid, c = call.data.split(":")
+        key = (int(chat_id), int(mid))
+    except ValueError:
+        await call.answer()
+        return
+    if c == "again":
+        game = rps_games.get(key)
+        if not game:
+            await call.answer("Игра завершена", show_alert=True)
+            return
+        game["picks"] = {}
+        await call.message.edit_text(rps_text(game), reply_markup=rps_kb(*key))
+        await call.answer()
+        return
+    game = rps_games.get(key)
+    if not game or c not in RPS:
+        await call.answer("Игра завершена", show_alert=True)
+        return
+    uid = call.from_user.id
+    if uid != game["owner"]:
+        if game["opp"] is None:
+            game["opp"] = uid
+        elif uid != game["opp"]:
+            await call.answer("Вы не участвуете в игре", show_alert=True)
+            return
+    if uid in game["picks"]:
+        await call.answer("Ты уже выбрал 😉")
+        return
+    game["picks"][uid] = c
+    await call.answer(f"Твой выбор: {RPS[c]}")
+    if game["opp"] and len(game["picks"]) == 2:
+        a, b = game["picks"][game["owner"]], game["picks"][game["opp"]]
+        res = "🤝 <b>Ничья!</b>" if a == b else ("🏆 Победил <b>Игрок 1</b>!" if RPS_BEATS[a] == b
+                                               else "🏆 Победил <b>Игрок 2</b>!")
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="🔄 Ещё раз", callback_data=f"rps:{key[0]}:{key[1]}:again")]])
+        await call.message.edit_text(
+            f"🪨✂️📄 <b>Камень-ножницы-бумага</b>\n─────────────\n"
+            f"Игрок 1: {RPS[a]}\nИгрок 2: {RPS[b]}\n\n{res}", reply_markup=kb)
+    else:
+        try:
+            await call.message.edit_text(rps_text(game), reply_markup=rps_kb(*key))
+        except TelegramBadRequest:
+            pass
+
+
+# ---------- .love ----------
+LOVE_SHAPE = ["0110110", "1111111", "1111111", "0111110", "0011100", "0001000"]
+
+
+def _love_frame(fill_rows: int, color: str = "❤️", bg: str = "🤍") -> str:
+    rows = []
+    n = len(LOVE_SHAPE)
+    for i, row in enumerate(LOVE_SHAPE):
+        on = i >= n - fill_rows
+        rows.append("".join(color if (ch == "1" and on) else bg for ch in row))
+    return "\n".join(rows)
+
+
+@router.business_message(F.text.regexp(r"^\.love(\s+.+)?$", flags=re.S | re.I))
+async def business_love(message: Message, bot: Bot):
+    owner_uid = await _check_owner_command(message)
+    if not owner_uid:
+        return
+    await save_business_message(message, owner_uid)
+    text = message.text[5:].strip()[:200]
+    bc, chat_id, mid = message.business_connection_id, message.chat.id, message.message_id
+
+    async def show(t):
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=mid, text=t, business_connection_id=bc)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after)
+        except Exception:
+            pass
+
+    frames = [_love_frame(i) for i in range(1, len(LOVE_SHAPE) + 1)]
+    frames += [_love_frame(6, c) for c in ("🧡", "💛", "💚", "💙", "💜", "💖", "❤️")]
+    for f in frames:
+        await show(f)
+        await asyncio.sleep(0.55)
+    final = _love_frame(6, "❤️")
+    await show(final + (f"\n\n💌 <b>{esc(text)}</b>" if text else "\n\n💌 <b>Люблю тебя</b>"))
+
+
+# ---------- .wordle ----------
+WORDLE_WORDS = (
+    "актер абзац багаж банан белка берег бетон билет бинго блеск бокал болид борщ1 бочка брусок буква бутон вагон "
+    "валет вальс ведро весна ветер вилка виски вишня волна ворон время вышка газон гений герой гинея глина гонка "
+    "гость грань гроза груша дождь домик дрова дымок едок1 ёжик1 жених жираф живот загар замок запах заяц1 звезда "
+    "зебра земля зерно зефир игрок икона имидж исток кабан канал каток кефир кино1 кисть клоун ковер кокос комар "
+    "конус кофта крыша кубок лампа лапша лимон лодка ложка лотос лугов1 магия майка малыш манго маска мелок мечта "
+    "минус мираж мишка молот море1 мотор мышка народ нитка новье1 носок облак1 образ овощи океан олень опера орган "
+    "осень отдых пакет палец парус пенал перец песок пирог пламя пленка повар поезд полет порог почта право принц "
+    "пульт радио ракета рамка ребус река1 ручка рынок салат сахар свеча север семья сироп скала слива снег1 сокол "
+    "сосна спорт сталь стена столб сумка сфера театр тесто тигр1 товар толпа точка трава туман улица успех утюг1 "
+    "фасад ферма финик фокус форма фрукт хвост хлеб1 хобби холст цапля центр цирк1 чайка часы1 череп честь шапка "
+    "шарик шахта шкаф1 школа шоссе шпага штора экран юбка1 юмор1 якорь ягода ярлык"
+)
+WORDLE_DAILY = [w for w in WORDLE_WORDS.split() if not any(ch.isdigit() for ch in w) and len(w) == 5]
+RU_WORD_RE = re.compile(r"^[а-яё]+$")
+wordle_games: dict = {}       # chat_id -> game
+wordle_flow: dict = {}        # owner_uid -> {"chat", "bc", "mid"}
+WORDLE_TRIES = 6
+
+
+def _norm(w: str) -> str:
+    return (w or "").strip().lower().replace("ё", "е")
+
+
+def wordle_daily_word() -> str:
+    day = (utcnow() + timedelta(hours=3)).strftime("%Y-%m-%d")
+    idx = int(hashlib.sha256(f"wordle:{day}".encode()).hexdigest(), 16) % len(WORDLE_DAILY)
+    return WORDLE_DAILY[idx]
+
+
+def wordle_score(guess: str, word: str) -> str:
+    res = ["⬜"] * len(word)
+    left = {}
+    for i, (g, w) in enumerate(zip(guess, word)):
+        if g == w:
+            res[i] = "🟩"
+        else:
+            left[w] = left.get(w, 0) + 1
+    for i, g in enumerate(guess):
+        if res[i] != "🟩" and left.get(g, 0) > 0:
+            res[i] = "🟨"
+            left[g] -= 1
+    return "".join(res)
+
+
+def wordle_board(game, footer="") -> str:
+    n = len(game["word"])
+    head = "📅 Слово дня" if game["mode"] == "daily" else "✍️ Слово загадал Игрок 1"
+    rows = [f"{wordle_score(g, game['word'])}  <code>{g.upper()}</code>" for g in game["guesses"]]
+    rows += ["⬛" * n] * (WORDLE_TRIES - len(game["guesses"]))
+    who = "оба игрока" if game["mode"] == "daily" else "отгадывает Игрок 2"
+    return (f"🔤 <b>Wordle</b> · {head}\n─────────────\n" + "\n".join(rows) +
+            f"\n\nБукв: <b>{n}</b> · попыток: {len(game['guesses'])}/{WORDLE_TRIES} · {who}\n"
+            + (footer or "<i>Пиши слово прямо в чат 👇  🟩 на месте · 🟨 есть в слове · ⬜ нет</i>"))
+
+
+async def wordle_edit(game, text):
+    try:
+        await bot_ref.edit_message_text(chat_id=game["chat"], message_id=game["mid"], text=text,
+                                        business_connection_id=game["bc"])
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            log.warning("wordle edit: %s", e)
+
+
+@router.business_message(F.text.regexp(r"^\.wordle\s*$", flags=re.I))
+async def business_wordle(message: Message, bot: Bot):
+    owner_uid = await _check_owner_command(message)
+    if not owner_uid:
+        return
+    await save_business_message(message, owner_uid)
+    bc, chat_id, mid = message.business_connection_id, message.chat.id, message.message_id
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📅 Слово дня", callback_data=f"wdl:daily:{chat_id}:{mid}")],
+        [InlineKeyboardButton(text="✍️ Загадать своё", callback_data=f"wdl:own:{chat_id}:{mid}")],
+    ])
+    try:
+        await bot.edit_message_text(chat_id=chat_id, message_id=mid, business_connection_id=bc,
+                                    text="🔤 <b>Wordle</b>\n─────────────\nУгадай слово за 6 попыток.\n"
+                                         "Выбери режим:", reply_markup=kb)
+    except Exception as e:
+        log.warning("wordle menu: %s", e)
+        return
+    wordle_games.pop(chat_id, None)
+    wordle_games[chat_id] = {"chat": chat_id, "mid": mid, "bc": bc, "owner": owner_uid,
+                             "word": None, "mode": None, "guesses": [], "ended": False}
+
+
+@router.callback_query(F.data.startswith("wdl:"))
+async def wordle_mode(call: CallbackQuery):
+    try:
+        _, mode, chat_id, mid = call.data.split(":")
+        chat_id, mid = int(chat_id), int(mid)
+    except ValueError:
+        await call.answer()
+        return
+    game = wordle_games.get(chat_id)
+    if not game or game["mid"] != mid or game["word"]:
+        await call.answer("Игра уже идёт или устарела", show_alert=True)
+        return
+    if call.from_user.id != game["owner"]:
+        await call.answer("Режим выбирает тот, кто запустил игру", show_alert=True)
+        return
+    if mode == "daily":
+        game.update(word=wordle_daily_word(), mode="daily")
+        await wordle_edit(game, wordle_board(game))
+        await call.answer("Слово дня загадано!")
+        return
+    wordle_flow[game["owner"]] = {"chat": chat_id, "mid": mid}
+    try:
+        await bot_ref.send_message(game["owner"],
+                                   "✍️ <b>Wordle</b>\nНапиши слово, которое загадаешь собеседнику.\n"
+                                   "Только русские буквы, от 4 до 8 букв, без пробелов.\n\n<i>Отмена: /cancel</i>")
+        await wordle_edit(game, "🔤 <b>Wordle</b>\n─────────────\n⏳ Игрок 1 придумывает слово…")
+        await call.answer("Напиши слово мне в личку 👆")
+    except Exception:
+        wordle_flow.pop(game["owner"], None)
+        await call.answer("Сначала запусти бота в личке: /start", show_alert=True)
+
+
+@router.message(F.chat.type == "private", F.text, F.func(lambda m: m.from_user and m.from_user.id in wordle_flow))
+async def wordle_own_word(message: Message):
+    uid = message.from_user.id
+    if message.text.strip().lower() in ("/cancel", "отмена"):
+        wordle_flow.pop(uid, None)
+        await message.answer("❌ Отменено.")
+        return
+    word = _norm(message.text)
+    if not RU_WORD_RE.match(word):
+        await message.answer("⚠️ Только русские буквы, одно слово без пробелов и цифр. Попробуй ещё раз.")
+        return
+    if not 4 <= len(word) <= 8:
+        await message.answer("⚠️ В слове должно быть от 4 до 8 букв.")
+        return
+    if len(set(word)) == 1 or not re.search(r"[аеиоуыэюя]", word) or re.search(r"[бвгджзйклмнпрстфхцчшщ]{5}", word):
+        await message.answer("⚠️ Это не похоже на настоящее слово 🙂 Напиши обычное русское слово.")
+        return
+    flow = wordle_flow.pop(uid)
+    game = wordle_games.get(flow["chat"])
+    if not game or game["mid"] != flow["mid"]:
+        await message.answer("⚠️ Игра уже закрыта. Запусти заново: .wordle")
+        return
+    game.update(word=word, mode="own")
+    await wordle_edit(game, wordle_board(game))
+    await message.answer(f"✅ Загадано: <b>{word.upper()}</b>. Собеседник уже может отгадывать!")
+
+
+def _wordle_guess_filter(m: Message) -> bool:
+    g = wordle_games.get(m.chat.id) if m.chat else None
+    if not g or not g["word"] or g["ended"] or not m.text or not m.from_user:
+        return False
+    t = _norm(m.text)
+    return len(t) == len(g["word"]) and bool(RU_WORD_RE.match(t))
+
+
+@router.business_message(F.func(_wordle_guess_filter))
+async def wordle_guess(message: Message):
+    game = wordle_games[message.chat.id]
+    owner_uid = await _resolve_owner(message)
+    if owner_uid:
+        try:
+            await save_business_message(message, owner_uid)
+        except Exception:
+            pass
+    if game["mode"] == "own" and message.from_user.id == game["owner"]:
+        return
+    guess = _norm(message.text)
+    if guess in game["guesses"]:
+        return
+    game["guesses"].append(guess)
+    if guess == game["word"]:
+        game["ended"] = True
+        await wordle_edit(game, wordle_board(game, f"🎉 <b>Угадано с {len(game['guesses'])} попытки!</b> "
+                                                   f"Слово: <b>{game['word'].upper()}</b>"))
+    elif len(game["guesses"]) >= WORDLE_TRIES:
+        game["ended"] = True
+        await wordle_edit(game, wordle_board(game, f"😔 Попытки кончились. Слово было: <b>{game['word'].upper()}</b>"))
+    else:
+        await wordle_edit(game, wordle_board(game))
 
 
 # ---------- Общий обработчик бизнес-сообщений ----------
@@ -7456,6 +7736,10 @@ async def game_callback(call: CallbackQuery, bot: Bot):
             "number": random.randint(1, 100), "tries": 0, "bc": bc
         }
         await call.message.edit_text("🎲 <b>Угадай число</b> от 1 до 100. Пишите в чат.")
+    elif kind == "rps":
+        rps_games[(chat_id, call.message.message_id)] = {"owner": owner_uid, "opp": None, "picks": {}}
+        await call.message.edit_text(rps_text(rps_games[(chat_id, call.message.message_id)]),
+                                     reply_markup=rps_kb(chat_id, call.message.message_id))
     elif kind == "ttt":
         ttt_games[(chat_id, call.message.message_id)] = {
             "board": [""] * 9, "turn": "❌", "owner": owner_uid,
