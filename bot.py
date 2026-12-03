@@ -8492,7 +8492,7 @@ class AnswerSafe(BaseRequestMiddleware):
             return await make_request(bot, method)
         except TelegramBadRequest as e:
             if isinstance(method, AnswerCallbackQuery) and any(
-                    x in str(e).lower() for x in ("query is too old", "query id is invalid", "response timeout")):
+                    x in str(e).lower() for x in ("query is too old", "query id is invalid", "query is already answered", "query_id_invalid", "response timeout")):
                 return True
             raise
 
@@ -8548,7 +8548,8 @@ async def main():
     bot_ref.session.middleware(AnswerSafe())
     dp.include_router(router)
     setup_winter(bot_ref)
-    bot_ref.session.middleware(ButtonStyler())
+    # ButtonStyler отключён: изменение всех клавиатур на лету было косметическим,
+    # но могло отклоняться Telegram API и ломать отправку/редактирование сообщений.
     setup_tabs(bot_ref)
 
     asyncio.create_task(update_all_business_names())
