@@ -2023,9 +2023,9 @@ async def cb_main(call: CallbackQuery):
     if not await require_sub(call):
         return
     try:
-        await call.message.edit_text("<tg-emoji emoji-id='5444858026869679390'>🏠</tg-emoji> <b>Главное меню</b>" + winter_menu_suffix(), reply_markup=main_menu())
+        await call.message.edit_text(main_menu_text(), reply_markup=main_menu())
     except TelegramBadRequest:
-        await call.message.answer("<tg-emoji emoji-id='5444858026869679390'>🏠</tg-emoji> <b>Главное меню</b>" + winter_menu_suffix(), reply_markup=main_menu())
+        await call.message.answer(main_menu_text(), reply_markup=main_menu())
     await call.answer()
 
 
