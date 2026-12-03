@@ -1231,7 +1231,7 @@ async def cb_check_sub(call: CallbackQuery):
 
 def main_menu_text():
     if winter_decor_active():
-        return "❄️ <b>Главное меню BobMod</b>\\n☃️ Зима пришла!"
+        return "❄️ <b>Главное меню BobMod</b>\n☃️ Зима пришла!"
     return "🏠 <b>Главное меню BobMod</b>"
 
 
