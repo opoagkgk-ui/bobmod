@@ -1237,6 +1237,7 @@ def admin_menu():
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:broadcast")],
         [InlineKeyboardButton(text="🚫 Баны", callback_data="adm:bans")],
         [InlineKeyboardButton(text="🎟 Промокоды", callback_data="adm:promos")],
+        [InlineKeyboardButton(text="🖼 Вкладки", callback_data="adm:tabs")],
         [InlineKeyboardButton(text="⚙️ Система", callback_data="adm:sys")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:main")],
     ])
@@ -8198,6 +8199,261 @@ def setup_winter(bot: Bot):
     router.business_message.outer_middleware(winter_outer_middleware)
 
 
+# ============================================================
+# 🖼 КАРТИНКИ ВКЛАДОК: баннер сверху экрана бота, загрузка через админку
+# ============================================================
+from aiogram.methods import EditMessageMedia, DeleteMessage
+from aiogram.types import InputMediaPhoto
+
+TAB_TITLES = {
+    "main": "Главное меню", "premium": "Premium", "ref": "Рефералка", "ai": "Искусственный интеллект",
+    "ag": "Игры с ИИ", "spin": "Рулетка", "clicker": "Кликер", "settings": "Настройки",
+    "help": "Возможности", "support": "Поддержка", "media": "Медиапартнёрство",
+}
+TAB_BY_CALLBACK = {
+    "menu:main": "main", "menu:premium": "premium", "menu:ref": "ref", "menu:ai": "ai", "ai:menu": "ai",
+    "ag:menu": "ag", "spin:start": "spin", "spin:roll": "spin", "menu:clicker": "clicker",
+    "menu:settings": "settings", "menu:help": "help", "menu:support": "support", "menu:media": "media",
+}
+tab_banners: dict[str, str] = {}               # вкладка -> file_id картинки
+banner_state: dict[tuple, dict] = {}           # (chat, message_id) -> {"tab", "kind": photo|pair, "orphan": id}
+_tab_ctx = contextvars.ContextVar("tab_ctx", default=None)
+tab_flow: dict[int, list] = {}                 # owner -> очередь вкладок, для которых ждём фото
+CAPTION_LIMIT = 1000
+
+
+async def load_tab_banners():
+    await db_execute("CREATE TABLE IF NOT EXISTS tab_banners (tab TEXT PRIMARY KEY, file_id TEXT NOT NULL)")
+    for tab, fid in await db_fetchall("SELECT tab, file_id FROM tab_banners") or []:
+        tab_banners[str(tab)] = str(fid)
+
+
+async def save_tab_banner(tab, file_id):
+    await db_execute("INSERT INTO tab_banners(tab, file_id) VALUES(?,?) "
+                     "ON CONFLICT(tab) DO UPDATE SET file_id=excluded.file_id", (tab, file_id))
+    tab_banners[tab] = file_id
+
+
+def _visible_len(text) -> int:
+    return len(re.sub(r"<[^>]+>", "", text or ""))
+
+
+class TabBanner(BaseRequestMiddleware):
+    """Подставляет баннер вкладки: подпись к фото, а если текст длинный — фото отдельным сообщением выше."""
+
+    async def _delete(self, make_request, bot, chat_id, *mids):
+        for mid in mids:
+            if mid:
+                try:
+                    await make_request(bot, DeleteMessage(chat_id=chat_id, message_id=mid))
+                except Exception:
+                    pass
+
+    def _plan(self, tab, text):
+        banner = tab_banners.get(tab) if tab else None
+        if not banner:
+            return None, "none"
+        return banner, ("caption" if _visible_len(text) <= CAPTION_LIMIT else "pair")
+
+    async def _send_new(self, make_request, bot, method, tab):
+        """Отправляет экран заново с нужным баннером. Возвращает Message."""
+        banner, kind = self._plan(tab, method.text)
+        chat_id = method.chat_id
+        if kind == "caption":
+            msg = await make_request(bot, SendPhoto(chat_id=chat_id, photo=banner, caption=method.text,
+                                                     parse_mode=method.parse_mode, reply_markup=method.reply_markup,
+                                                     message_thread_id=getattr(method, "message_thread_id", None)))
+            banner_state[(chat_id, msg.message_id)] = {"tab": tab, "kind": "photo", "orphan": None}
+            return msg
+        if kind == "pair":
+            photo = await make_request(bot, SendPhoto(chat_id=chat_id, photo=banner))
+            msg = await make_request(bot, method)
+            banner_state[(chat_id, msg.message_id)] = {"tab": tab, "kind": "pair", "orphan": photo.message_id}
+            return msg
+        return await make_request(bot, method)
+
+    async def __call__(self, make_request, bot, method):
+        if getattr(method, "business_connection_id", None):
+            return await make_request(bot, method)
+        ctx = _tab_ctx.get()
+        tab = ctx["tab"] if ctx else None
+        try:
+            if (isinstance(method, SendMessage) and tab and tab_banners.get(tab) and not ctx["sent"]
+                    and isinstance(method.reply_markup, (InlineKeyboardMarkup, dict))):
+                ctx["sent"] = True      # баннер только у первого экрана с кнопками за одно действие
+                return await self._send_new(make_request, bot, method, tab)
+            if (isinstance(method, EditMessageText) and method.chat_id is not None
+                    and method.message_id is not None and not method.inline_message_id):
+                return await self._edit(make_request, bot, method, tab)
+        except TelegramBadRequest:
+            raise
+        except Exception:
+            log.exception("tab banner failed")
+        return await make_request(bot, method)
+
+    async def _edit(self, make_request, bot, method, tab):
+        key = (method.chat_id, method.message_id)
+        state = banner_state.get(key)
+        if tab is None and state:
+            tab = state["tab"]          # внутри вкладки (кнопки, подэкраны) баннер остаётся
+        banner, kind = self._plan(tab, method.text)
+        cur = state["kind"] if state else None
+
+        async def replace():
+            new = await self._send_new(make_request, bot, SendMessage(
+                chat_id=method.chat_id, text=method.text, parse_mode=method.parse_mode,
+                reply_markup=method.reply_markup, link_preview_options=method.link_preview_options), tab)
+            old = banner_state.pop(key, None)
+            await self._delete(make_request, bot, method.chat_id, method.message_id,
+                               old["orphan"] if old else None)
+            return new
+
+        if kind == "caption":
+            if cur == "photo":
+                try:
+                    return await make_request(bot, EditMessageMedia(
+                        chat_id=method.chat_id, message_id=method.message_id,
+                        media=InputMediaPhoto(media=banner, caption=method.text, parse_mode=method.parse_mode),
+                        reply_markup=method.reply_markup))
+                except TelegramBadRequest as e:
+                    if "not modified" in str(e).lower():
+                        return True
+            return await replace()
+        if kind == "pair":
+            if cur == "pair" and state["tab"] == tab:
+                return await make_request(bot, method)
+            return await replace()
+        # без баннера
+        if cur in ("photo", "pair"):
+            return await replace()
+        try:
+            return await make_request(bot, method)
+        except TelegramBadRequest as e:
+            if "no text in the message" in str(e).lower():
+                return await replace()
+            raise
+
+
+async def tab_ctx_middleware(handler, event, data):
+    tab = None
+    if isinstance(event, CallbackQuery):
+        data = event.data or ""
+        tab = "" if data.startswith(("adm:", "tab:")) else TAB_BY_CALLBACK.get(data)
+    elif isinstance(event, Message) and event.chat.type == "private" and (event.text or "").startswith("/start"):
+        tab = "main"
+    token = _tab_ctx.set({"tab": tab, "sent": False} if tab is not None else None)
+    try:
+        return await handler(event, data)
+    finally:
+        _tab_ctx.reset(token)
+
+
+# ---------- админка: загрузка картинок ----------
+def tabs_menu():
+    rows = [[InlineKeyboardButton(text=("✅ " if t in tab_banners else "➕ ") + title, callback_data=f"tab:set:{t}")]
+            for t, title in TAB_TITLES.items()]
+    rows.append([InlineKeyboardButton(text="📥 Загрузить все по очереди", callback_data="tab:all")])
+    rows.append([InlineKeyboardButton(text="📦 Поставить готовые дизайны", callback_data="tab:seed")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+TABS_TEXT = ("🖼 <b>Картинки вкладок</b>\n─────────────\n"
+             "Выбери вкладку и пришли фото. Оно появится сверху этого экрана в боте.\n"
+             "✅ картинка есть · ➕ нет\n\n"
+             "<i>Фото отправляй как фото (со сжатием), лучше 16:9.</i>")
+
+
+@router.callback_query(F.data == "adm:tabs")
+async def cb_adm_tabs(call: CallbackQuery):
+    if call.from_user.id != owner_id:
+        return
+    tab_flow.pop(owner_id, None)
+    await call.message.edit_text(TABS_TEXT, reply_markup=tabs_menu())
+    await call.answer()
+
+
+async def _ask_next_tab(target):
+    queue = tab_flow.get(owner_id) or []
+    if not queue:
+        tab_flow.pop(owner_id, None)
+        await target.answer("✅ Готово. Картинки применены.", reply_markup=tabs_menu())
+        return
+    t = queue[0]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏭ Пропустить", callback_data="tab:skip"),
+         InlineKeyboardButton(text="🗑 Убрать картинку", callback_data=f"tab:del:{t}")],
+        [InlineKeyboardButton(text="✖️ Закончить", callback_data="adm:tabs")]])
+    await target.answer(f"📷 Пришли фото для вкладки <b>«{TAB_TITLES[t]}»</b>"
+                        + (f"\nВ очереди ещё: {len(queue) - 1}" if len(queue) > 1 else ""), reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("tab:"))
+async def cb_tab(call: CallbackQuery, bot: Bot):
+    if call.from_user.id != owner_id:
+        return
+    parts = call.data.split(":")
+    act = parts[1]
+    if act == "set" and parts[2] in TAB_TITLES:
+        tab_flow[owner_id] = [parts[2]]
+        await call.answer()
+        await _ask_next_tab(call.message)
+    elif act == "all":
+        tab_flow[owner_id] = list(TAB_TITLES)
+        await call.answer()
+        await _ask_next_tab(call.message)
+    elif act == "skip":
+        q = tab_flow.get(owner_id) or []
+        if q:
+            q.pop(0)
+        await call.answer()
+        await _ask_next_tab(call.message)
+    elif act == "del" and parts[2] in TAB_TITLES:
+        await db_execute("DELETE FROM tab_banners WHERE tab=?", (parts[2],))
+        tab_banners.pop(parts[2], None)
+        q = tab_flow.get(owner_id) or []
+        if q and q[0] == parts[2]:
+            q.pop(0)
+        await call.answer("Картинка убрана")
+        await _ask_next_tab(call.message)
+    elif act == "seed":
+        await call.answer("Загружаю…")
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "tabs")
+        done, failed = 0, []
+        for tab in TAB_TITLES:
+            path = os.path.join(folder, f"{tab}.jpg")
+            if not os.path.exists(path):
+                failed.append(tab)
+                continue
+            try:
+                msg = await bot.send_photo(owner_id, FSInputFile(path), disable_notification=True)
+                await save_tab_banner(tab, msg.photo[-1].file_id)
+                await bot.delete_message(owner_id, msg.message_id)
+                done += 1
+            except Exception as e:
+                log.warning("tab seed %s: %s", tab, e)
+                failed.append(tab)
+        await call.message.answer(f"📦 Поставлено дизайнов: <b>{done}</b>"
+                                  + (f"\nНе удалось: {', '.join(failed)}" if failed else ""),
+                                  reply_markup=tabs_menu())
+
+
+@router.message(F.chat.type == "private", F.photo, F.func(lambda m: m.from_user and m.from_user.id == owner_id
+                                                           and bool(tab_flow.get(owner_id))))
+async def tab_photo(message: Message):
+    queue = tab_flow[owner_id]
+    tab = queue.pop(0)
+    await save_tab_banner(tab, message.photo[-1].file_id)
+    await message.answer(f"✅ Картинка для «{TAB_TITLES[tab]}» сохранена.")
+    await _ask_next_tab(message)
+
+
+def setup_tabs(bot: Bot):
+    router.message.outer_middleware(tab_ctx_middleware)
+    router.callback_query.outer_middleware(tab_ctx_middleware)
+    bot.session.middleware(TabBanner())
+
+
 async def main():
     global bot_ref, db_client
 
@@ -8218,12 +8474,14 @@ async def main():
     log.info("Turso connection test passed")
 
     await init_db()
+    await load_tab_banners()
 
     bot_ref = Bot(api_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
     setup_winter(bot_ref)
     bot_ref.session.middleware(ButtonStyler())
+    setup_tabs(bot_ref)
 
     asyncio.create_task(update_all_business_names())
     asyncio.create_task(weekly_publish_loop())
