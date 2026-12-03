@@ -3123,7 +3123,7 @@ async def support_owner_reply(message: Message):
         await message.answer(f"⚠️ Не удалось отправить: {esc(str(e)[:150])}")
 
 
-@router.message(F.chat.type == "private", ~F.text.startswith("/"))
+@router.message(F.chat.type == "private", ~F.text.startswith("/"), ~F.photo)
 async def receive_setting_value(message: Message):
     user = message.from_user
     if not user:
