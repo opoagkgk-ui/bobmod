@@ -8367,12 +8367,13 @@ class TabBanner(BaseRequestMiddleware):
 async def tab_ctx_middleware(handler, event, data):
     tab = None
     if isinstance(event, CallbackQuery):
-        data = event.data or ""
-        tab = "" if data.startswith(("adm:", "tab:")) else TAB_BY_CALLBACK.get(data)
+        callback_data = event.data or ""
+        tab = "" if callback_data.startswith(("adm:", "tab:")) else TAB_BY_CALLBACK.get(callback_data)
     elif isinstance(event, Message) and event.chat.type == "private" and (event.text or "").startswith("/start"):
         tab = "main"
     token = _tab_ctx.set({"tab": tab, "sent": False} if tab is not None else None)
     try:
+        # aiogram outer middleware expects the context dict as the second argument.
         return await handler(event, data)
     finally:
         _tab_ctx.reset(token)
