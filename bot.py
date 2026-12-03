@@ -197,7 +197,8 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
                     rows = cursor.fetchall() if cursor.description is not None else []
                     # Без commit() записи живут только в открытой транзакции и откатываются
                     # при простое/переподключении (из-за этого возвращались спины).
-                    db_client.commit()
+                    if not sql.lstrip()[:7].lower().startswith(("select", "pragma", "explain")):
+                        db_client.commit()
                     return SimpleNamespace(rows=rows)
                 except Exception as exc:
                     try:
@@ -638,13 +639,21 @@ SETTINGS_COLS = ["user_id", "answer_first_enabled", "answer_first_text",
                  "off_hours_start", "off_hours_end", "off_hours_text",
                  "forward_to_owner_enabled"]
 
+_settings_cache: dict = {}   # user_id -> (dict, время)
+SETTINGS_CACHE_TTL = 20
+
+
 async def get_settings(user):
+    hit = _settings_cache.get(user)
+    if hit and time.monotonic() - hit[1] < SETTINGS_CACHE_TTL:
+        return dict(hit[0])
     row = await db_fetchone("SELECT * FROM settings WHERE user_id=?", (user,))
-    if row:
-        return row_to_dict(row, SETTINGS_COLS)
-    await db_execute("INSERT OR IGNORE INTO settings(user_id) VALUES(?)", (user,))
-    row = await db_fetchone("SELECT * FROM settings WHERE user_id=?", (user,))
-    return row_to_dict(row, SETTINGS_COLS)
+    if not row:
+        await db_execute("INSERT OR IGNORE INTO settings(user_id) VALUES(?)", (user,))
+        row = await db_fetchone("SELECT * FROM settings WHERE user_id=?", (user,))
+    data = row_to_dict(row, SETTINGS_COLS)
+    _settings_cache[user] = (data, time.monotonic())
+    return dict(data)
 
 async def set_setting(user, key, value):
     allowed = {
@@ -656,6 +665,7 @@ async def set_setting(user, key, value):
         return
     await get_settings(user)
     await db_execute(f"UPDATE settings SET {key}=? WHERE user_id=?", (value, user))
+    _settings_cache.pop(user, None)
 
 
 async def get_ai_settings(user_id):
@@ -737,8 +747,17 @@ async def ensure_user(user_id, first_name=None, username=None):
     )
 
 
+_ban_cache: dict = {}   # user_id -> (значение, время)
+BAN_CACHE_TTL = 60
+
+
 async def is_banned(user_id):
-    return bool(await db_fetchval("SELECT is_banned FROM users WHERE user_id=?", (user_id,), 0))
+    hit = _ban_cache.get(user_id)
+    if hit and time.monotonic() - hit[1] < BAN_CACHE_TTL:
+        return hit[0]
+    val = bool(await db_fetchval("SELECT is_banned FROM users WHERE user_id=?", (user_id,), 0))
+    _ban_cache[user_id] = (val, time.monotonic())
+    return val
 
 async def is_ref_banned(user_id):
     return bool(await db_fetchval("SELECT banned_ref FROM users WHERE user_id=?", (user_id,), 0))
@@ -749,6 +768,7 @@ async def ban_user(user_id, reason=""):
         "UPDATE users SET is_banned=1, banned_at=?, banned_reason=? WHERE user_id=?",
         (utcnow().isoformat(), reason, user_id)
     )
+    _ban_cache.pop(user_id, None)
     await log_admin("ban", user_id, reason)
 
 async def unban_user(user_id):
@@ -756,6 +776,7 @@ async def unban_user(user_id):
         "UPDATE users SET is_banned=0, banned_at=NULL, banned_reason=NULL WHERE user_id=?",
         (user_id,)
     )
+    _ban_cache.pop(user_id, None)
     await log_admin("unban", user_id)
 
 async def ban_ref(user_id, flag=True):
@@ -2868,7 +2889,7 @@ async def cmd_media_revoke(message: Message, command: CommandObject):
 # 🔴 КРАСНЫЕ КНОПКИ ВО ВСЁМ БОТЕ
 # ============================================================
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
-from aiogram.methods import SendMessage, EditMessageText, SendPhoto, SendVideo, SendAnimation, SendDocument, EditMessageReplyMarkup, EditMessageCaption
+from aiogram.methods import AnswerCallbackQuery, SendMessage, EditMessageText, SendPhoto, SendVideo, SendAnimation, SendDocument, EditMessageReplyMarkup, EditMessageCaption
 
 BUTTON_STYLE = "danger"   # danger — красный, primary — синий, success — зелёный
 _STYLED_METHODS = (SendMessage, EditMessageText, SendPhoto, SendVideo, SendAnimation, SendDocument,
@@ -7884,9 +7905,17 @@ async def toys_finished() -> bool:
     return _toys_finished_cache
 
 
+_found_cache: dict = {}
+
+
 async def found_toys(user_id: int) -> set[str]:
+    hit = _found_cache.get(user_id)
+    if hit and time.monotonic() - hit[1] < 30:
+        return set(hit[0])
     rows = await db_fetchall("SELECT spot FROM winter_toys WHERE user_id=?", (user_id,))
-    return {str(r[0]) for r in rows or []}
+    val = {str(r[0]) for r in rows or []}
+    _found_cache[user_id] = (val, time.monotonic())
+    return set(val)
 
 
 def _strip_toy_buttons(markup):
@@ -8119,6 +8148,7 @@ async def cb_toy_collect(call: CallbackQuery):
             "ON CONFLICT(user_id, spot) DO NOTHING RETURNING spot",
             (uid, spot, utcnow().isoformat()),
         )
+        _found_cache.pop(uid, None)
     except Exception:
         await call.answer("⚠️ Ошибка, попробуй ещё раз", show_alert=True)
         return
@@ -8454,6 +8484,42 @@ def setup_tabs(bot: Bot):
     bot.session.middleware(TabBanner())
 
 
+class AnswerSafe(BaseRequestMiddleware):
+    """Повторный или просроченный answerCallbackQuery не должен ронять обработчик."""
+
+    async def __call__(self, make_request, bot, method):
+        try:
+            return await make_request(bot, method)
+        except TelegramBadRequest as e:
+            if isinstance(method, AnswerCallbackQuery) and any(
+                    x in str(e).lower() for x in ("query is too old", "query id is invalid", "response timeout")):
+                return True
+            raise
+
+
+async def _late_answer(call):
+    await asyncio.sleep(0.7)
+    try:
+        await call.answer()
+    except Exception:
+        pass
+
+
+async def fast_answer_middleware(handler, event, data):
+    """Если обработчик не ответил на нажатие за 0,7 с, снимаем «часики» с кнопки сами."""
+    task = asyncio.create_task(_late_answer(event))
+    try:
+        return await handler(event, data)
+    except Exception:
+        try:
+            await event.answer()
+        except Exception:
+            pass
+        raise
+    finally:
+        task.cancel()
+
+
 async def main():
     global bot_ref, db_client
 
@@ -8478,6 +8544,8 @@ async def main():
 
     bot_ref = Bot(api_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
+    router.callback_query.outer_middleware(fast_answer_middleware)
+    bot_ref.session.middleware(AnswerSafe())
     dp.include_router(router)
     setup_winter(bot_ref)
     bot_ref.session.middleware(ButtonStyler())
