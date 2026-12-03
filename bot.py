@@ -8524,8 +8524,7 @@ async def main():
     bot_ref.session.middleware(AnswerSafe())
     dp.include_router(router)
     setup_winter(bot_ref)
-    # ButtonStyler отключён: изменение всех клавиатур на лету было косметическим,
-    # но могло отклоняться Telegram API и ломать отправку/редактирование сообщений.
+    bot_ref.session.middleware(ButtonStyler())
     setup_tabs(bot_ref)
 
     asyncio.create_task(update_all_business_names())
