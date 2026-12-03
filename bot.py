@@ -8497,29 +8497,6 @@ class AnswerSafe(BaseRequestMiddleware):
             raise
 
 
-async def _late_answer(call):
-    await asyncio.sleep(0.7)
-    try:
-        await call.answer()
-    except Exception:
-        pass
-
-
-async def fast_answer_middleware(handler, event, data):
-    """Если обработчик не ответил на нажатие за 0,7 с, снимаем «часики» с кнопки сами."""
-    task = asyncio.create_task(_late_answer(event))
-    try:
-        return await handler(event, data)
-    except Exception:
-        try:
-            await event.answer()
-        except Exception:
-            pass
-        raise
-    finally:
-        task.cancel()
-
-
 async def main():
     global bot_ref, db_client
 
@@ -8544,7 +8521,6 @@ async def main():
 
     bot_ref = Bot(api_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
-    router.callback_query.outer_middleware(fast_answer_middleware)
     bot_ref.session.middleware(AnswerSafe())
     dp.include_router(router)
     setup_winter(bot_ref)
