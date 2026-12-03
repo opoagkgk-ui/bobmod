@@ -1229,6 +1229,12 @@ async def cb_check_sub(call: CallbackQuery):
         pass
 
 
+def main_menu_text():
+    if winter_decor_active():
+        return "❄️ <b>Главное меню BobMod</b>\\n☃️ Зима пришла!"
+    return "🏠 <b>Главное меню BobMod</b>"
+
+
 def main_menu():
     if winter_decor_active():
         return winter_main_menu()
@@ -1333,19 +1339,7 @@ async def cmd_start(message: Message, command: Command):
     # ============================================================'' '
 
 
-    await message.answer(
-        winter_greeting_header() +
-        f"👋 <b>Привет! Я {BOT_NAME}.</b>\n"
-        f"Статус: {status}\n"
-        f"{spin_msg}\n\n"
-        "Помогаю в ваших Telegram-чатах:\n"
-        "• автоматические ответы\n"
-        "• сохранение удалённых сообщений\n"
-        "• ИИ-помощник через <code>.ai</code>\n"
-        "• и другие команды\n\n"
-        "<i>Как подключить: Профиль → Изменить → Автоматизация чатов</i>",
-        reply_markup=main_menu()
-    )
+    await message.answer(main_menu_text(), reply_markup=main_menu())
 
 
 # ---------- РУЛЕТКА (Строгая логика) ----------
