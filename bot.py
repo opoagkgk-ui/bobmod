@@ -1534,7 +1534,7 @@ async def cmd_help(message: Message):
         "<code>.sticker</code> (ответом на фото) — сделать стикер\n"
         "<code>.strike</code> — серия общения с уткой 🦆\n"
         "<code>.whois</code> — информация о собеседнике\n"
-        "<code>.typing</code> — показать «печатает»\n"
+        "<code>.fake</code> — настоящий статус «печатает/записывает…» (<code>.fake help</code>)\n"
         "<code>.nomute</code> — анти-мут\n"
         "<code>.mute 60</code> · <code>.unmute</code> · <code>.muted</code>\n"
         "<code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>\n\n"
@@ -2050,7 +2050,7 @@ async def cb_help(call: CallbackQuery):
         "<b><tg-emoji emoji-id='5445094086862205639'>📖</tg-emoji> Возможности бота</b>\n─────────────\n"
         "<b>В бизнес-чатах:</b>\n"
         "<code>.ai</code> · <code>.save</code> · <code>.music</code> · <code>.circle</code> · <code>.pub</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
-        "<code>.whois</code> · <code>.typing</code> · <code>.mute</code>\n"
+        "<code>.whois</code> · <code>.fake</code> · <code>.mute</code>\n"
         "<code>.nomute</code> · <code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>\n\n"
         "<b><tg-emoji emoji-id='5445223416917422632'>💎</tg-emoji> Premium:</b>\n"
         f"• {PREMIUM_DAILY_LIMIT} запросов ИИ в день\n"
@@ -2970,7 +2970,7 @@ SUPPORT_PROMPT = f"""Ты — ИИ-поддержка Telegram-бота BobMod (
 .sticker — ответом на фото: сделать стикер
 .strike — серия (стрик) общения с собеседником
 .whois — информация о собеседнике
-.typing — показать «печатает»
+.fake — настоящий статус «печатает/записывает…» (.fake help)
 .mute 60 — 60 секунд бот удаляет сообщения собеседника (можно до 86400 сек; .mute 60 ID — конкретному человеку). .unmute — снять, .muted — список. Пользователей с Premium замутить нельзя
 .nomute — анти-мут: бот дублирует твои сообщения, если тебя глушат. Повторная команда выключает
 .note текст — заметка к чату; .note — показать
@@ -7002,7 +7002,7 @@ async def business_sticker(message: Message, bot: Bot):
 
 
 # ---------- Остальные команды ----------
-@router.business_message(F.text.regexp(r"^\.(help|whois|typing|mute(?:\s+\d+(?:\s+\d+)?)?|unmute|muted|id|ping|note(?:\s+.+)?|game|nomute)$"))
+@router.business_message(F.text.regexp(r"^\.(help|whois|mute(?:\s+\d+(?:\s+\d+)?)?|unmute|muted|id|ping|note(?:\s+.+)?|game|nomute)$"))
 async def business_commands(message: Message, bot: Bot):
     owner_uid = await _check_owner_command(message)
     if not owner_uid:
@@ -7043,7 +7043,6 @@ async def business_commands(message: Message, bot: Bot):
                 "<code>.sticker</code> (ответом на фото) · стикер\n"
                 "<code>.strike</code> · серия общения с уткой 🦆\n"
                 "<code>.whois</code> · инфо о собеседнике\n"
-                "<code>.typing</code> · показать «печатает»\n"
                 "<code>.fake</code> · настоящий статус «печатает/записывает…» (<code>.fake help</code>)\n"
                 "<code>.nomute</code> · анти-мут\n"
                 "<code>.mute 60</code> · <code>.unmute</code> · <code>.muted</code>\n"
@@ -7099,12 +7098,6 @@ async def business_commands(message: Message, bot: Bot):
                     f"📅 Первый контакт: {esc(first_str)}\n"
                     f"<tg-emoji emoji-id='5444921463536641665'>💬</tg-emoji> Сообщений: <b>{msg_count}</b>"
                 )
-        elif cmd == ".typing":
-            try:
-                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING, business_connection_id=bc)
-            except Exception:
-                pass
-            await edit("⌨️ <i>Печатает…</i>")
         elif cmd == ".nomute":
             row = await db_fetchone("SELECT 1 FROM nomute_chats WHERE chat_id=?", (chat_id,))
             if row:
