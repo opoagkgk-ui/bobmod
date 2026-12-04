@@ -6333,6 +6333,117 @@ FX_HELP = ("✨ <b>.fx</b> — сообщение с анимацией\n"
            "Эффекты: 🔥 👍 👎 ❤️ 🎉 💩\n<i>Работает только в личных чатах</i>")
 
 
+# ---------- .fake: настоящий статус «печатает…» и другие, без текста в чате ----------
+FAKE_ACTIONS = {
+    "typing": ("typing", "печатает…"),
+    "photo": ("upload_photo", "отправляет фото…"),
+    "rvideo": ("record_video", "записывает видео…"),
+    "uvideo": ("upload_video", "отправляет видео…"),
+    "rvoice": ("record_voice", "записывает голосовое…"),
+    "uvoice": ("upload_voice", "отправляет голосовое…"),
+    "file": ("upload_document", "отправляет файл…"),
+    "sticker": ("choose_sticker", "выбирает стикер…"),
+    "geo": ("find_location", "выбирает геопозицию…"),
+    "rcircle": ("record_video_note", "записывает кружок…"),
+    "ucircle": ("upload_video_note", "отправляет кружок…"),
+}
+FAKE_ALIASES = {
+    "text": "typing", "текст": "typing", "печатает": "typing", "t": "typing",
+    "фото": "photo",
+    "видео": "rvideo", "video": "rvideo", "записьвидео": "rvideo", "видеофайл": "uvideo",
+    "голос": "rvoice", "voice": "rvoice", "голосовое": "rvoice", "войс": "rvoice", "отправкаголоса": "uvoice",
+    "файл": "file", "документ": "file",
+    "стикер": "sticker", "гео": "geo", "location": "geo", "локация": "geo",
+    "кружок": "rcircle", "circle": "rcircle", "отправкакружка": "ucircle",
+}
+FAKE_HELP = (
+    "<b>💥 .fake — настоящий статус у собеседника</b>\n"
+    "Под твоим именем появится «печатает…» и другие статусы, а сама команда сразу исчезнет из чата.\n\n"
+    "<code>.fake</code> — «печатает…» 10 секунд\n"
+    "<code>.fake 30</code> — «печатает…» 30 секунд (от 1 до 300)\n"
+    "<code>.fake photo</code> — отправляет фото\n"
+    "<code>.fake rvideo</code> — записывает видео · <code>.fake uvideo</code> — отправляет видео\n"
+    "<code>.fake rvoice</code> — записывает голосовое · <code>.fake uvoice</code> — отправляет голосовое\n"
+    "<code>.fake file</code> — отправляет файл\n"
+    "<code>.fake sticker</code> — выбирает стикер\n"
+    "<code>.fake geo</code> — выбирает геопозицию\n"
+    "<code>.fake rcircle</code> — записывает кружок · <code>.fake ucircle</code> — отправляет кружок\n"
+    "<code>.fake rvoice 60</code> — тип и время вместе\n"
+    "<code>.fake stop</code> — остановить"
+)
+fake_tasks: dict = {}   # (connection_id, chat_id) -> asyncio.Task
+
+
+async def _fake_loop(bot: Bot, bc, chat_id, action, seconds):
+    end = time.monotonic() + seconds
+    try:
+        while time.monotonic() < end:
+            try:
+                await bot.send_chat_action(chat_id=chat_id, action=action, business_connection_id=bc)
+            except Exception as e:
+                log.warning("fake action failed: %s", e)
+                return
+            await asyncio.sleep(min(4.0, max(end - time.monotonic(), 0.1)))
+    except asyncio.CancelledError:
+        pass
+    finally:
+        if fake_tasks.get((bc, chat_id)) is asyncio.current_task():
+            fake_tasks.pop((bc, chat_id), None)
+
+
+@router.business_message(F.text.regexp(r"^\.fake(\s+[\s\S]*)?$"))
+async def business_fake(message: Message, bot: Bot):
+    owner_uid = await _resolve_owner(message)
+    if not owner_uid or not message.from_user or message.from_user.id != owner_uid:
+        return
+    if await is_banned(owner_uid):
+        return
+    bc = message.business_connection_id
+    chat_id = message.chat.id
+    key = (bc, chat_id)
+    tokens = (message.text or "")[5:].strip().lower().split()
+
+    async def remove_cmd():
+        try:
+            await bot.delete_business_messages(business_connection_id=bc, message_ids=[message.message_id])
+        except Exception:
+            pass
+
+    if tokens and tokens[0] in ("help", "помощь", "?"):
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=message.message_id, text=FAKE_HELP,
+                                        business_connection_id=bc)
+        except Exception as e:
+            log.warning("fake help: %s", e)
+        return
+    if tokens and tokens[0] in ("stop", "стоп", "off", "хватит"):
+        task = fake_tasks.pop(key, None)
+        if task:
+            task.cancel()
+        await remove_cmd()
+        return
+    kind, seconds = "typing", 10
+    for tok in tokens:
+        if tok.isdigit():
+            seconds = max(1, min(300, int(tok)))
+        else:
+            tok = FAKE_ALIASES.get(tok, tok)
+            if tok in FAKE_ACTIONS:
+                kind = tok
+            else:
+                try:
+                    await bot.edit_message_text(chat_id=chat_id, message_id=message.message_id,
+                                                text=FAKE_HELP, business_connection_id=bc)
+                except Exception:
+                    pass
+                return
+    old = fake_tasks.pop(key, None)
+    if old:
+        old.cancel()
+    fake_tasks[key] = asyncio.create_task(_fake_loop(bot, bc, chat_id, FAKE_ACTIONS[kind][0], seconds))
+    await remove_cmd()
+
+
 @router.business_message(F.text.regexp(r"^\.fx(\s+[\s\S]*)?$"))
 async def business_fx(message: Message, bot: Bot):
     owner_uid = await _resolve_owner(message)
@@ -6933,6 +7044,7 @@ async def business_commands(message: Message, bot: Bot):
                 "<code>.strike</code> · серия общения с уткой 🦆\n"
                 "<code>.whois</code> · инфо о собеседнике\n"
                 "<code>.typing</code> · показать «печатает»\n"
+                "<code>.fake</code> · настоящий статус «печатает/записывает…» (<code>.fake help</code>)\n"
                 "<code>.nomute</code> · анти-мут\n"
                 "<code>.mute 60</code> · <code>.unmute</code> · <code>.muted</code>\n"
                 "<code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>"
