@@ -2050,7 +2050,8 @@ async def cb_help(call: CallbackQuery):
         "<b><tg-emoji emoji-id='5445094086862205639'>📖</tg-emoji> Возможности бота</b>\n─────────────\n"
         "<b>В бизнес-чатах:</b>\n"
         "<code>.ai</code> · <code>.save</code> · <code>.music</code> · <code>.circle</code> · <code>.pub</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
-        "<code>.whois</code> · <code>.fake</code> · <code>.mute</code>\n"
+        "<code>.loud</code> · <code>.shakal</code> · <code>.gif</code> · <code>.fake</code>\n"
+        "<code>.whois</code> · <code>.mute</code>\n"
         "<code>.nomute</code> · <code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>\n\n"
         "<b><tg-emoji emoji-id='5445223416917422632'>💎</tg-emoji> Premium:</b>\n"
         f"• {PREMIUM_DAILY_LIMIT} запросов ИИ в день\n"
@@ -2970,7 +2971,7 @@ SUPPORT_PROMPT = f"""Ты — ИИ-поддержка Telegram-бота BobMod (
 .sticker — ответом на фото: сделать стикер
 .strike — серия (стрик) общения с собеседником
 .whois — информация о собеседнике
-.fake — настоящий статус «печатает/записывает…» (.fake help)
+.fake — настоящий статус «печатает/записывает…» (.fake help)\n.loud 25 — ответом на голосовое: сделать громче (0–100)\n.shakal — ответом на картинку: шакальное качество\n.gif — ответом на фото или видео: сделать GIF
 .mute 60 — 60 секунд бот удаляет сообщения собеседника (можно до 86400 сек; .mute 60 ID — конкретному человеку). .unmute — снять, .muted — список. Пользователей с Premium замутить нельзя
 .nomute — анти-мут: бот дублирует твои сообщения, если тебя глушат. Повторная команда выключает
 .note текст — заметка к чату; .note — показать
@@ -6999,6 +7000,178 @@ async def business_sticker(message: Message, bot: Bot):
     except Exception as e:
         log.error("sticker failed: %s", e)
         await edit(f"<tg-emoji emoji-id='5445265116754897405'>⚠️</tg-emoji> Не удалось: <code>{esc(str(e)[:200])}</code>")
+
+
+# ---------- .loud / .shakal / .gif ----------
+async def _ffmpeg(*args, timeout=120):
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg: " + err.decode(errors="ignore")[-150:])
+
+
+def _bm_helpers(message: Message, bot: Bot, tag: str):
+    bc = message.business_connection_id
+    chat_id = message.chat.id
+
+    async def edit(text):
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=message.message_id,
+                                        text=text, business_connection_id=bc)
+        except Exception as e:
+            log.warning("%s edit: %s", tag, e)
+
+    async def drop_cmd():
+        try:
+            await bot.delete_business_messages(business_connection_id=bc, message_ids=[message.message_id])
+        except Exception:
+            pass
+
+    return bc, chat_id, edit, drop_cmd
+
+
+@router.business_message(F.text.regexp(r"^\.(loud|громче)(\s+\d{1,3})?\s*$"))
+async def business_loud(message: Message, bot: Bot):
+    owner_uid = await _check_owner_command(message)
+    if not owner_uid:
+        return
+    await save_business_message(message, owner_uid)
+    bc, chat_id, edit, drop_cmd = _bm_helpers(message, bot, "loud")
+    parts = (message.text or "").split()
+    amount = max(0, min(100, int(parts[1]))) if len(parts) > 1 else 25
+    r = message.reply_to_message
+    media = (r.voice or r.audio) if r else None
+    if not media:
+        await edit("⚠️ Ответьте командой <code>.loud 25</code> на голосовое (число от 0 до 100).")
+        return
+    if (getattr(media, "file_size", 0) or 0) > 20 * 1024 * 1024:
+        await edit("⚠️ Файл слишком большой (макс. 20 МБ).")
+        return
+    if not shutil.which("ffmpeg"):
+        await edit("⚠️ На сервере не установлен <code>ffmpeg</code>.")
+        return
+    await edit("🔊 <i>Делаю громче…</i>")
+    tmpdir = tempfile.mkdtemp(prefix="loud_")
+    try:
+        src, dst = os.path.join(tmpdir, "in"), os.path.join(tmpdir, "out.ogg")
+        await bot.download(media.file_id, destination=src)
+        gain = 1 + amount / 25.0   # 25 → ×2, 100 → ×5; лимитер защищает от хрипа
+        await _ffmpeg("-i", src, "-vn", "-af", f"volume={gain:.2f},alimiter=limit=0.95",
+                      "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", dst)
+        await bot.send_voice(chat_id=chat_id, voice=FSInputFile(dst), business_connection_id=bc)
+        await drop_cmd()
+    except Exception as e:
+        log.error("loud failed: %s", e)
+        await edit(f"⚠️ Не удалось: <code>{esc(str(e)[:200])}</code>")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _shakal_jpeg(data: bytes) -> bytes:
+    from PIL import Image, ImageEnhance
+    img = Image.open(BytesIO(data)).convert("RGB")
+    w, h = img.size
+    scale = 360 / max(w, h) if max(w, h) > 360 else 1
+    small = img.resize((max(16, int(w * scale / 2.5)), max(16, int(h * scale / 2.5))), Image.BILINEAR)
+    for _ in range(3):
+        buf = BytesIO()
+        small.save(buf, "JPEG", quality=4)
+        small = Image.open(BytesIO(buf.getvalue())).convert("RGB")
+        small = ImageEnhance.Contrast(small).enhance(1.15)
+    out = small.resize((int(w * scale), int(h * scale)), Image.NEAREST)
+    buf = BytesIO()
+    out.save(buf, "JPEG", quality=5)
+    return buf.getvalue()
+
+
+@router.business_message(F.text.regexp(r"^\.(shakal|шакал)\s*$"))
+async def business_shakal(message: Message, bot: Bot):
+    owner_uid = await _check_owner_command(message)
+    if not owner_uid:
+        return
+    await save_business_message(message, owner_uid)
+    bc, chat_id, edit, drop_cmd = _bm_helpers(message, bot, "shakal")
+    r = message.reply_to_message
+    fid = None
+    if r and r.photo:
+        fid = r.photo[-1].file_id
+    elif r and r.document and (r.document.mime_type or "").startswith("image/"):
+        fid = r.document.file_id
+    elif r and r.sticker and not r.sticker.is_animated and not r.sticker.is_video:
+        fid = r.sticker.file_id
+    if not fid:
+        await edit("⚠️ Ответьте командой <code>.shakal</code> на картинку.")
+        return
+    try:
+        buf = BytesIO()
+        await bot.download(fid, destination=buf)
+        data = await asyncio.to_thread(_shakal_jpeg, buf.getvalue())
+        await bot.send_photo(chat_id=chat_id, photo=BufferedInputFile(data, filename="shakal.jpg"),
+                             business_connection_id=bc)
+        await drop_cmd()
+    except ImportError:
+        await edit("⚠️ Нужен пакет <code>Pillow</code>.")
+    except Exception as e:
+        log.error("shakal failed: %s", e)
+        await edit(f"⚠️ Не удалось: <code>{esc(str(e)[:200])}</code>")
+
+
+@router.business_message(F.text.regexp(r"^\.(gif|гиф)\s*$"))
+async def business_gif(message: Message, bot: Bot):
+    owner_uid = await _check_owner_command(message)
+    if not owner_uid:
+        return
+    await save_business_message(message, owner_uid)
+    bc, chat_id, edit, drop_cmd = _bm_helpers(message, bot, "gif")
+    r = message.reply_to_message
+    video = None
+    photo_id = None
+    if r:
+        video = r.video or r.animation or r.video_note
+        if not video and r.document and (r.document.mime_type or "").startswith("video/"):
+            video = r.document
+        if not video:
+            if r.photo:
+                photo_id = r.photo[-1].file_id
+            elif r.document and (r.document.mime_type or "").startswith("image/"):
+                photo_id = r.document.file_id
+    if not video and not photo_id:
+        await edit("⚠️ Ответьте командой <code>.gif</code> на фото или видео.")
+        return
+    if video and (getattr(video, "file_size", 0) or 0) > 20 * 1024 * 1024:
+        await edit("⚠️ Видео слишком большое (макс. 20 МБ).")
+        return
+    if not shutil.which("ffmpeg"):
+        await edit("⚠️ На сервере не установлен <code>ffmpeg</code>.")
+        return
+    await edit("🎞 <i>Делаю GIF…</i>")
+    tmpdir = tempfile.mkdtemp(prefix="gif_")
+    try:
+        src, dst = os.path.join(tmpdir, "in"), os.path.join(tmpdir, "out.mp4")
+        await bot.download(video.file_id if video else photo_id, destination=src)
+        if video:
+            await _ffmpeg("-i", src, "-t", "10", "-an",
+                          "-vf", "scale=trunc(min(480\\,iw)/2)*2:-2:flags=lanczos,fps=15",
+                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                          "-pix_fmt", "yuv420p", "-movflags", "+faststart", dst)
+        else:
+            from PIL import Image
+            with Image.open(src) as im:
+                w, h = im.size
+            k = 640 / max(w, h) if max(w, h) > 640 else 1
+            w2, h2 = max(2, int(w * k) // 2 * 2), max(2, int(h * k) // 2 * 2)
+            await _ffmpeg("-loop", "1", "-i", src, "-t", "3",
+                          "-vf", f"scale={w2 * 2}:{h2 * 2},zoompan=z='min(zoom+0.004,1.3)':d=75:s={w2}x{h2}:fps=25",
+                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                          "-pix_fmt", "yuv420p", "-movflags", "+faststart", dst)
+        await bot.send_animation(chat_id=chat_id, animation=FSInputFile(dst), business_connection_id=bc)
+        await drop_cmd()
+    except Exception as e:
+        log.error("gif failed: %s", e)
+        await edit(f"⚠️ Не удалось: <code>{esc(str(e)[:200])}</code>")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # ---------- Остальные команды ----------
