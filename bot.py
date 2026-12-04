@@ -191,6 +191,7 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
 
             busy_retries = 0
             stream_reconnected = False
+            retry_any = False
             while True:
                 try:
                     cursor = db_client.execute(sql, args)
@@ -214,6 +215,18 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
                             raise
                         _reconnect_turso_locked()
                         stream_reconnected = True
+                        continue
+
+                    # Любая другая сетевая ошибка на чтении: один раз пересоздаём соединение и повторяем,
+                    # иначе db_fetchall молча вернёт [] и топ/счётчики покажутся пустыми.
+                    is_read = sql.lstrip()[:7].lower().startswith(("select", "pragma", "explain"))
+                    if is_read and not stream_reconnected and not retry_any:
+                        retry_any = True
+                        log.warning("DB read failed (%s), reconnecting and retrying", exc)
+                        try:
+                            _reconnect_turso_locked()
+                        except Exception:
+                            raise exc
                         continue
 
                     retryable_busy = (
