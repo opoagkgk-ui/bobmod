@@ -5163,14 +5163,32 @@ async def cb_adm_unban_ref(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("adm:reset_ref:"))
 async def cb_adm_reset_ref(call: CallbackQuery):
+    """Шаг 1: спрашиваем подтверждение, чтобы случайный тап не стирал рефералов."""
     if call.from_user.id != owner_id:
         return
     uid = int(call.data.split(":")[2])
+    cnt = await db_fetchval("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (uid,), 0)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"✅ Да, удалить ({cnt})", callback_data=f"adm:reset_ref_ok:{uid}")],
+        [InlineKeyboardButton(text="⬅️ Отмена", callback_data=f"adm:user_card:{uid}")],
+    ])
+    await call.message.edit_text(
+        f"⚠️ <b>Сбросить рефералов?</b>\nУ пользователя <code>{uid}</code> приглашённых: <b>{cnt}</b>. "
+        "Они будут удалены безвозвратно, и счётчик недели обнулится.", reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:reset_ref_ok:"))
+async def cb_adm_reset_ref_ok(call: CallbackQuery):
+    if call.from_user.id != owner_id:
+        return
+    uid = int(call.data.split(":")[2])
+    cnt = await db_fetchval("SELECT COUNT(*) FROM referrals WHERE referrer_id=?", (uid,), 0)
     await db_execute("DELETE FROM referrals WHERE referrer_id=?", (uid,))
     await db_execute("DELETE FROM referrals WHERE user_id=?", (uid,))
     await db_execute("DELETE FROM pending_referrals WHERE referrer_id=?", (uid,))
     await db_execute("DELETE FROM pending_referrals WHERE user_id=?", (uid,))
-    await log_admin("reset_ref", uid)
+    await log_admin("reset_ref", uid, f"удалено приглашённых: {cnt}")
     await call.answer("✅ Реферал сброшен", show_alert=True)
     call.data = f"adm:user_card:{uid}"
     await cb_adm_user_card(call)
