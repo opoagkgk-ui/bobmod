@@ -2050,7 +2050,7 @@ async def cb_help(call: CallbackQuery):
         "<b><tg-emoji emoji-id='5445094086862205639'>📖</tg-emoji> Возможности бота</b>\n─────────────\n"
         "<b>В бизнес-чатах:</b>\n"
         "<code>.ai</code> · <code>.save</code> · <code>.music</code> · <code>.circle</code> · <code>.pub</code> · <code>.anim</code> · <code>.qr</code> · <code>.stt</code> · <code>.tr</code> · <code>.sticker</code> · <code>.strike</code>\n"
-        "<code>.loud</code> · <code>.shakal</code> · <code>.gif</code> · <code>.fake</code>\n"
+        "<code>.loud</code> · <code>.shakal</code> · <code>.gif</code> · <code>.fake</code> · <code>.clone</code>\n"
         "<code>.whois</code> · <code>.mute</code>\n"
         "<code>.nomute</code> · <code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>\n\n"
         "<b><tg-emoji emoji-id='5445223416917422632'>💎</tg-emoji> Premium:</b>\n"
@@ -2971,7 +2971,7 @@ SUPPORT_PROMPT = f"""Ты — ИИ-поддержка Telegram-бота BobMod (
 .sticker — ответом на фото: сделать стикер
 .strike — серия (стрик) общения с собеседником
 .whois — информация о собеседнике
-.fake — настоящий статус «печатает/записывает…» (.fake help)\n.loud 25 — ответом на голосовое: сделать громче (0–100)\n.shakal — ответом на картинку: шакальное качество\n.gif — ответом на фото или видео: сделать GIF
+.fake — настоящий статус «печатает/записывает…» (.fake help)\n.loud 25 — ответом на голосовое: сделать громче (0–100)\n.shakal — ответом на картинку: шакальное качество\n.gif — ответом на фото или видео: сделать GIF\n.clone — ответом на сообщение собеседника: скопировать его имя, фото и описание себе (.clone back — вернуть своё)
 .mute 60 — 60 секунд бот удаляет сообщения собеседника (можно до 86400 сек; .mute 60 ID — конкретному человеку). .unmute — снять, .muted — список. Пользователей с Premium замутить нельзя
 .nomute — анти-мут: бот дублирует твои сообщения, если тебя глушат. Повторная команда выключает
 .note текст — заметка к чату; .note — показать
@@ -7172,6 +7172,196 @@ async def business_gif(message: Message, bot: Bot):
         await edit(f"⚠️ Не удалось: <code>{esc(str(e)[:200])}</code>")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ---------- .clone: скопировать профиль собеседника (имя, фото, описание) ----------
+CLONE_AUTO_REVERT = 60 * 60     # через час свой профиль возвращается сам
+clone_revert_tasks: dict = {}
+_clone_table_ready = False
+
+
+async def _clone_prepare_table():
+    global _clone_table_ready
+    if _clone_table_ready:
+        return
+    await db_execute("CREATE TABLE IF NOT EXISTS clone_backup(connection_id TEXT PRIMARY KEY, data TEXT, ts TEXT)")
+    _clone_table_ready = True
+
+
+async def _download_user_photo(bot: Bot, user_id: int):
+    """Байты текущего фото профиля пользователя или None."""
+    try:
+        photos = await bot.get_user_profile_photos(user_id, limit=1)
+        if photos.total_count and photos.photos:
+            buf = BytesIO()
+            await bot.download(photos.photos[0][-1].file_id, destination=buf)
+            return buf.getvalue()
+    except Exception as e:
+        log.warning("clone photo %s: %s", user_id, e)
+    return None
+
+
+async def _user_bio(bot: Bot, user_id: int):
+    try:
+        chat = await bot.get_chat(user_id)
+        return getattr(chat, "bio", None)
+    except Exception as e:
+        log.warning("clone bio %s: %s", user_id, e)
+        return None
+
+
+async def _set_photo(bot: Bot, bc, data):
+    from aiogram.types import InputProfilePhotoStatic
+    if data:
+        await bot.set_business_account_profile_photo(
+            business_connection_id=bc,
+            photo=InputProfilePhotoStatic(photo=BufferedInputFile(data, filename="photo.jpg")))
+    else:
+        await bot.remove_business_account_profile_photo(business_connection_id=bc)
+
+
+async def clone_revert(bot: Bot, bc, owner_uid):
+    """Вернуть свой профиль из резервной копии. Возвращает текст-итог."""
+    await _clone_prepare_table()
+    raw = await db_fetchval("SELECT data FROM clone_backup WHERE connection_id=?", (bc,))
+    task = clone_revert_tasks.pop(bc, None)
+    if task and task is not asyncio.current_task():
+        task.cancel()
+    if not raw:
+        return "Копии твоего профиля нет: клонирование не включено."
+    import base64
+    d = json.loads(raw)
+    done, failed = [], []
+    try:
+        async with name_update_lock:
+            await bot.set_business_account_name(business_connection_id=bc, first_name=d["f"][:64],
+                                                last_name=(d.get("l") or "")[:64] or None)
+        await save_base_name(bc, json.dumps({"f": d["f"], "l": d.get("l") or ""}, ensure_ascii=False))
+        last_set_names.pop(bc, None)
+        done.append("имя")
+    except Exception as e:
+        log.warning("clone revert name: %s", e)
+        failed.append("имя")
+    if d.get("bio") is not None:
+        try:
+            await bot.set_business_account_bio(business_connection_id=bc, bio=d["bio"][:140] or None)
+            done.append("описание")
+        except Exception as e:
+            log.warning("clone revert bio: %s", e)
+            failed.append("описание")
+    if d.get("photo_known"):
+        try:
+            await _set_photo(bot, bc, base64.b64decode(d["photo"]) if d.get("photo") else None)
+            done.append("фото")
+        except Exception as e:
+            log.warning("clone revert photo: %s", e)
+            failed.append("фото")
+    if not failed:
+        await db_execute("DELETE FROM clone_backup WHERE connection_id=?", (bc,))
+    text = "↩️ Твой профиль возвращён: " + (", ".join(done) or "ничего")
+    if failed:
+        text += ". Не удалось вернуть: " + ", ".join(failed) + ". Резервная копия сохранена, повтори <code>.clone back</code>."
+    return text
+
+
+async def _clone_auto_revert(bot: Bot, bc, owner_uid):
+    try:
+        await asyncio.sleep(CLONE_AUTO_REVERT)
+        text = await clone_revert(bot, bc, owner_uid)
+        await bot.send_message(owner_uid, "⏰ Час клонирования прошёл. " + text)
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        log.warning("clone auto revert: %s", e)
+
+
+@router.business_message(F.text.regexp(r"^\.(clone|клон)(\s+(back|назад|off|стоп|вернуть))?\s*$"))
+async def business_clone(message: Message, bot: Bot):
+    owner_uid = await _check_owner_command(message)
+    if not owner_uid:
+        return
+    await save_business_message(message, owner_uid)
+    bc, chat_id, edit, drop_cmd = _bm_helpers(message, bot, "clone")
+    parts = (message.text or "").split()
+    if len(parts) > 1:
+        res = await clone_revert(bot, bc, owner_uid)
+        await drop_cmd()
+        try:
+            await bot.send_message(owner_uid, res)
+        except Exception:
+            pass
+        return
+    r = message.reply_to_message
+    target = r.from_user if r else None
+    if not target or target.id == owner_uid or target.is_bot:
+        await edit("⚠️ Ответьте командой <code>.clone</code> на сообщение собеседника. Вернуть своё: <code>.clone back</code>")
+        return
+    import base64
+    await _clone_prepare_table()
+    try:
+        have_backup = await db_fetchval("SELECT 1 FROM clone_backup WHERE connection_id=?", (bc,))
+        if not have_backup:
+            mine = await get_name_parts(bc)
+            if not mine:
+                await edit("⚠️ Не удалось прочитать твоё текущее имя.")
+                return
+            my_photo = await _download_user_photo(bot, owner_uid)
+            photos = None
+            try:
+                photos = await bot.get_user_profile_photos(owner_uid, limit=1)
+            except Exception:
+                pass
+            known = bool(photos is not None and (my_photo is not None or photos.total_count == 0))
+            backup = {"f": mine["f"], "l": mine["l"], "bio": await _user_bio(bot, owner_uid),
+                      "photo_known": known,
+                      "photo": base64.b64encode(my_photo).decode() if my_photo else ""}
+            await db_execute("INSERT OR REPLACE INTO clone_backup(connection_id, data, ts) VALUES(?,?,?)",
+                             (bc, json.dumps(backup, ensure_ascii=False), utcnow().isoformat()))
+        done, skipped = [], []
+        first = (target.first_name or "").strip() or "Аноним"
+        last = (target.last_name or "").strip()
+        async with name_update_lock:
+            await bot.set_business_account_name(business_connection_id=bc, first_name=first[:64],
+                                                last_name=last[:64] or None)
+        await save_base_name(bc, json.dumps({"f": first, "l": last}, ensure_ascii=False))
+        last_set_names.pop(bc, None)
+        done.append("имя")
+        bio = await _user_bio(bot, target.id)
+        if bio:
+            try:
+                await bot.set_business_account_bio(business_connection_id=bc, bio=bio[:140])
+                done.append("описание")
+            except Exception as e:
+                log.warning("clone set bio: %s", e)
+                skipped.append("описание")
+        else:
+            skipped.append("описание (недоступно)")
+        photo = await _download_user_photo(bot, target.id)
+        if photo:
+            try:
+                await _set_photo(bot, bc, photo)
+                done.append("фото")
+            except Exception as e:
+                log.warning("clone set photo: %s", e)
+                skipped.append("фото")
+        else:
+            skipped.append("фото (недоступно)")
+        old = clone_revert_tasks.pop(bc, None)
+        if old:
+            old.cancel()
+        clone_revert_tasks[bc] = asyncio.create_task(_clone_auto_revert(bot, bc, owner_uid))
+        await drop_cmd()
+        text = f"😢 Профиль скопирован: {', '.join(done)}."
+        if skipped:
+            text += "\nНе скопировано: " + ", ".join(skipped) + "."
+        text += f"\nЧерез час твой профиль вернётся сам, раньше можно командой <code>.clone back</code>."
+        try:
+            await bot.send_message(owner_uid, text)
+        except Exception:
+            pass
+    except Exception as e:
+        log.error("clone failed: %s", e)
+        await edit(f"⚠️ Не удалось: <code>{esc(str(e)[:200])}</code>")
 
 
 # ---------- Остальные команды ----------
