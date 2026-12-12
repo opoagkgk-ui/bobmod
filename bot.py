@@ -5816,7 +5816,7 @@ def dl_prompt_kb(token):
 
 
 def dl_prompt_text(url):
-    return f"🎬 <b>Загрузить видео?</b>\n<code>{esc(url[:120])}</code>"
+    return f"🎬 <b>Загрузить видео?</b>\n<code>{esc(url[:80])}</code>"
 
 
 async def dl_delete_prompt(bot: Bot, item, msg):
@@ -8804,7 +8804,7 @@ async def cmd_plugins(message: Message, command: CommandObject):
         page = max(1, int((command.args or "1").strip()))
     except ValueError:
         page = 1
-    page_size = 10
+    page_size = 8
     total_public = int(await db_fetchval(
         "SELECT COUNT(*) FROM bob_plugins WHERE visibility='public' AND approved=1 AND enabled=1", (), 0
     ) or 0)
@@ -8817,7 +8817,7 @@ async def cmd_plugins(message: Message, command: CommandObject):
         (page_size, (page - 1) * page_size)
     )
     own_rows = await db_fetchall(
-        "SELECT id,name,visibility,enabled,version FROM bob_plugins WHERE owner_id=? ORDER BY updated_at DESC LIMIT 20",
+        "SELECT id,name,visibility,enabled,version FROM bob_plugins WHERE owner_id=? ORDER BY updated_at DESC LIMIT 10",
         (message.from_user.id,)
     )
     lines = [f"🌐 <b>Публичный каталог</b> · страница {page}/{total_pages} · всего {total_public}"]
