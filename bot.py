@@ -8727,6 +8727,7 @@ def _plugin_filter(value, filters):
     import unicodedata
     small = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ")
     text = str(value)
+    wrappers = []
     for name in filters:
         name = name.strip().lower()
         if name == "ascii":
@@ -8742,11 +8743,13 @@ def _plugin_filter(value, filters):
         elif name == "smallcaps":
             text = text.translate(small)
         elif name in ("mono", "bold", "italic"):
-            text = f"<{ 'code' if name == 'mono' else 'b' if name == 'bold' else 'i' }>{esc(text)}</{ 'code' if name == 'mono' else 'b' if name == 'bold' else 'i' }>"
-            return text
+            wrappers.append("code" if name == "mono" else "b" if name == "bold" else "i")
         else:
             raise ValueError(f"Неизвестный фильтр: {name}")
-    return esc(text)
+    rendered = esc(text)
+    for tag in wrappers:
+        rendered = f"<{tag}>{rendered}</{tag}>"
+    return rendered
 
 
 async def render_plugin_response(template, message, bot, plugin_id, owner_uid, args_text="", filters=None):
@@ -8780,7 +8783,7 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid, a
     filtered_args = _plugin_filter(values["args"], filters) if filters else None
     safe_template = template.replace(r"\n", "\n")
     marker_values = {}
-    calc_vars = {f"arg{i+1}": (arg_values[i] if i < len(arg_values) else "") for i in range(10)}
+    calc_vars = {f"arg{i+1}": (int(arg_values[i]) if i < len(arg_values) and arg_values[i].isdigit() else (arg_values[i] if i < len(arg_values) else "")) for i in range(10)}
     calc_vars["args"] = args_text
     def replace_token(match):
         key, filter_spec = match.group(1), match.group(2)
@@ -9086,7 +9089,7 @@ async def cmd_plugin_create(message: Message, command: CommandObject):
         await message.answer("Можно хранить не более 50 плагинов на одного владельца.")
         return
     plugin_input_state[message.from_user.id] = {"name": name, "plugin_id": None}
-    await message.answer("Пришли DSL-правила одним сообщением или .py-файлом. /cancel — отмена.")
+    await message.answer("Пришли правила BobScript одним сообщением или .py-файлом (файл читается как текст, Python не запускается). /cancel — отмена.")
 
 
 @router.message(Command("plugin_edit"), F.chat.type == "private")
