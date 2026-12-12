@@ -8509,6 +8509,8 @@ def parse_plugin_source(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not source or len(source) > PLUGIN_SOURCE_MAX:
         raise ValueError(f"Код должен быть от 1 до {PLUGIN_SOURCE_MAX} символов.")
+    if re.search(r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|AIza[0-9A-Za-z_-]{30,}|Bearer\\s+[A-Za-z0-9._-]{20,})", source):
+        raise ValueError("Похоже, в исходнике указан API-ключ. Удали его из кода и сохрани через /plugin_secret.")
     rules = []
     for line_no, raw in enumerate(source.split("\n"), 1):
         line = raw.strip()
@@ -8701,7 +8703,8 @@ def plugin_help_text():
         "<code>/plugin_vars ID</code> / <code>/plugin_var_delete ID KEY</code> — список/удаление.\n"
         "<code>/plugin_ai Название | задача</code> — AI (Premium, 2 успешных плагина в неделю).\n\n"
         "Правила:\n<code>.hello => world!</code>\n<code>contains: цена => Здравствуйте!</code>\n"
-        "<code>equals: привет => Привет!</code>\n\n"
+        "<code>equals: привет => Привет!</code>\n"
+        "Переменная в ответе: <code>.hello => Привет, ${GREETING}</code>; секреты не подставляются в сообщения.\n\n"
         "Данные Telegram (не БД): <code>{user.id}</code>, <code>{user.name}</code>, "
         "<code>{user.username}</code>, <code>{user.language}</code>, <code>{user.is_bot}</code>, "
         "<code>{user.is_premium}</code>, <code>{chat.id}</code>, <code>{chat.type}</code>, "
