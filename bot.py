@@ -8509,7 +8509,7 @@ def parse_plugin_source(source):
     source = source.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not source or len(source) > PLUGIN_SOURCE_MAX:
         raise ValueError(f"Код должен быть от 1 до {PLUGIN_SOURCE_MAX} символов.")
-    if re.search(r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|AIza[0-9A-Za-z_-]{30,}|Bearer\\s+[A-Za-z0-9._-]{20,})", source):
+    if re.search(r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|AIza[0-9A-Za-z_-]{30,}|Bearer\s+[A-Za-z0-9._-]{20,})", source):
         raise ValueError("Похоже, в исходнике указан API-ключ. Удали его из кода и сохрани через /plugin_secret.")
     rules = []
     for line_no, raw in enumerate(source.split("\n"), 1):
