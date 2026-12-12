@@ -8712,7 +8712,9 @@ def plugin_help_text():
         "<code>{message.text}</code>, <code>{message.date}</code>, <code>{reply.user.id}</code>, "
         "<code>{reply.user.name}</code>, <code>{reply.user.username}</code>, <code>{reply.text}</code>, "
         "<code>{telegram.member_count}</code>, <code>{telegram.admins}</code>.\n"
-        "Системные команды BobMod зарезервированы. Произвольный Python не запускается."
+        "Системные команды BobMod зарезервированы. Произвольный Python и произвольные HTTP-запросы не запускаются. "
+        "Секреты шифруются при наличии пакета cryptography и переменной окружения PLUGIN_SECRETS_KEY (Fernet); "
+        "секреты не копируются при установке и не подставляются в ответы."
     )
 
 
