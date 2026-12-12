@@ -8072,11 +8072,13 @@ async def business_message_handler(message: Message, bot: Bot):
     if not sender:
         return
 
-    try:
-        if await run_owner_plugins(message, owner_uid, bot):
-            return
-    except Exception:
-        log.exception("plugin dispatch failed")
+    # Owner-entered plugin commands are handled here; customer auto-replies run only after mute checks.
+    if sender.id == owner_uid:
+        try:
+            if await run_owner_plugins(message, owner_uid, bot):
+                return
+        except Exception:
+            log.exception("plugin command dispatch failed")
 
     try:
         await strike_on_message(message, owner_uid)
@@ -8170,6 +8172,12 @@ async def business_message_handler(message: Message, bot: Bot):
                 return
         except Exception:
             pass
+
+    try:
+        if await run_owner_plugins(message, owner_uid, bot):
+            return
+    except Exception:
+        log.exception("plugin auto-reply dispatch failed")
 
     s = await get_settings(owner_uid)
     premium_owner = await is_premium(owner_uid)
