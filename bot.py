@@ -8552,8 +8552,8 @@ def parse_plugin_source(source):
                     )
                 kind, trigger, response = match.group(1).lower(), match.group(2).strip(), match.group(3)
                 if kind == "regex":
-                    if (len(trigger) > 100 or re.search(r"\\[1-9]|\(\?[=!<]|\([^)]*[+*][^)]*\)[+*{]", trigger)
-                            or re.search(r"\.\*[+*]|\.\+[+*]", trigger)):
+                    if (len(trigger) > 100 or any(ch in trigger for ch in "()|{}") or len(re.findall(r"[*+?]", trigger)) > 2
+                            or re.search(r"\\[1-9]|[*+?]{2}", trigger)):
                         raise ValueError("Regex слишком сложный или небезопасный.")
                     try:
                         re.compile(trigger, re.I)
@@ -8704,6 +8704,7 @@ def _plugin_safe_calc(expression, variables):
                 value = a ** b
             else: raise ValueError("Операция запрещена")
             if isinstance(value, (int, float)) and abs(value) > 10**12: raise ValueError("Результат слишком большой")
+            if isinstance(value, str) and len(value) > 1000: raise ValueError("Строка слишком длинная")
             return value
         if isinstance(node, ast.Compare):
             left = ev(node.left)
@@ -8729,7 +8730,15 @@ def _plugin_filter(value, filters):
     for name in filters:
         name = name.strip().lower()
         if name == "ascii":
-            text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+            translit = str.maketrans({
+                "а":"a","б":"b","в":"v","г":"g","д":"d","е":"e","ё":"yo","ж":"zh","з":"z","и":"i","й":"y",
+                "к":"k","л":"l","м":"m","н":"n","о":"o","п":"p","р":"r","с":"s","т":"t","у":"u","ф":"f",
+                "х":"h","ц":"ts","ч":"ch","ш":"sh","щ":"shch","ъ":"","ы":"y","ь":"","э":"e","ю":"yu","я":"ya",
+                "А":"A","Б":"B","В":"V","Г":"G","Д":"D","Е":"E","Ё":"Yo","Ж":"Zh","З":"Z","И":"I","Й":"Y",
+                "К":"K","Л":"L","М":"M","Н":"N","О":"O","П":"P","Р":"R","С":"S","Т":"T","У":"U","Ф":"F",
+                "Х":"H","Ц":"Ts","Ч":"Ch","Ш":"Sh","Щ":"Shch","Ъ":"","Ы":"Y","Ь":"","Э":"E","Ю":"Yu","Я":"Ya"
+            })
+            text = unicodedata.normalize("NFKD", text.translate(translit)).encode("ascii", "ignore").decode("ascii")
         elif name == "smallcaps":
             text = text.translate(small)
         elif name in ("mono", "bold", "italic"):
@@ -8781,6 +8790,14 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid, a
                 rendered = esc(raw)
             except Exception:
                 rendered = "—"
+        elif key.startswith("if:"):
+            try:
+                condition, choices = key[3:].split("?", 1)
+                yes_text, no_text = choices.split(":", 1)
+                selected = yes_text.strip().strip('"\\'') if _plugin_safe_calc(condition, calc_vars) == "True" else no_text.strip().strip('"\\'')
+                rendered = esc(selected)
+            except Exception:
+                rendered = "—"
         elif key in values:
             rendered = filtered_args if key == "args" and filtered_args is not None else esc(values[key])
         else:
@@ -8791,7 +8808,7 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid, a
         marker = f"__BOBPLUGIN_{len(marker_values)}__"
         marker_values[marker] = rendered
         return marker
-    safe_template = re.sub(r"\{([a-zA-Z0-9_.]+|calc:[^{}]{1,120})(?:\s*\|\s*([a-z, |]+))?\}", replace_token, safe_template)
+    safe_template = re.sub(r"\{([a-zA-Z0-9_.]+|calc:[^{}]{1,120}|if:[^{}]{1,180})(?:\s*\|\s*([a-z, |]+))?\}", replace_token, safe_template)
     rendered = esc(safe_template)
     for marker, value in marker_values.items():
         rendered = rendered.replace(marker, value)
@@ -9351,7 +9368,7 @@ async def plugin_document_input(message: Message, bot: Bot):
         await message.answer("Можно загрузить только .py-файл.")
         return
     if (document.file_size or 0) > PLUGIN_SOURCE_MAX:
-        await message.answer("Файл больше 8 КБ.")
+        await message.answer("Файл больше 16 КБ.")
         return
     try:
         buffer = BytesIO()
@@ -10115,12 +10132,3 @@ async def main():
             "business_connection", "business_message",
             "edited_business_message", "deleted_business_messages"
         ])
-    finally:
-        await asyncio.to_thread(db_client.close)
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        pass
