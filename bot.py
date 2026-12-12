@@ -2162,6 +2162,10 @@ async def cmd_cancel(message: Message):
         ai_games.pop(user.id, None)
         await message.answer("❌ Игра остановлена")
         return
+    if user.id in plugin_secret_input_state:
+        plugin_secret_input_state.pop(user.id, None)
+        await message.answer("❌ Ввод секрета отменён.")
+        return
     if user.id in plugin_input_state:
         plugin_input_state.pop(user.id, None)
         await message.answer("❌ Создание/редактирование плагина отменено.")
@@ -3158,6 +3162,28 @@ async def support_owner_reply(message: Message):
 async def receive_setting_value(message: Message):
     user = message.from_user
     if not user:
+        return
+
+    secret_state = plugin_secret_input_state.get(user.id)
+    if secret_state and message.text:
+        try:
+            encrypted = _plugin_secret_cipher().encrypt(message.text.encode()).decode()
+            await db_execute_strict(
+                """INSERT INTO bob_plugin_variables(plugin_id,owner_id,name,value,is_secret,updated_at)
+                   VALUES(?,?,?,?,1,?) ON CONFLICT(plugin_id,owner_id,name) DO UPDATE SET
+                   value=excluded.value,is_secret=1,updated_at=excluded.updated_at""",
+                (secret_state["plugin_id"],user.id,secret_state["key"],encrypted,utcnow().isoformat())
+            )
+            plugin_secret_input_state.pop(user.id,None)
+            try:
+                await message.delete()
+                await message.answer(f"🔐 Секрет <code>{esc(secret_state['key'])}</code> сохранён; исходное сообщение удалено.")
+            except Exception:
+                await message.answer(
+                    f"🔐 Секрет <code>{esc(secret_state['key'])}</code> сохранён, но Telegram не разрешил удалить исходное сообщение. Удали его вручную."
+                )
+        except Exception as error:
+            await message.answer("Не удалось сохранить секрет: " + esc(str(error)[:200]))
         return
 
     plugin_state = plugin_input_state.get(user.id)
@@ -8380,6 +8406,7 @@ PLUGIN_RESERVED_COMMANDS = {
 }
 PLUGIN_PREMIUM_COMMANDS = {"stt": "расшифровка голосовых сообщений"}
 plugin_input_state = {}
+plugin_secret_input_state = {}
 _plugin_ai_locks = {}
 
 
@@ -8576,8 +8603,8 @@ def plugin_help_text():
         "<code>/plugin_create Название</code> — создать; затем отправить DSL или .py-файл.\n"
         "<code>/plugin_edit ID</code> — изменить исходник; <code>/plugin_view ID</code> — посмотреть код.\n"
         "<code>/plugin_public ID</code> / <code>/plugin_private ID</code> — видимость.\n"
-        "<code>/plugin_install ID</code> — независимая копия; <code>/plugin_delete ID</code> — удалить.\n"
-        "<code>/plugin_var ID KEY VALUE</code> — переменная; <code>/plugin_secret ID KEY VALUE</code> — секрет.\n"
+        "<code>/plugin_install ID</code> — независимая копия; <code>/plugin_enable ID</code> / <code>/plugin_disable ID</code>; <code>/plugin_delete ID</code>.\n"
+        "<code>/plugin_var ID KEY VALUE</code> — переменная; <code>/plugin_secret ID KEY</code> — секрет (значение отправляется следующим сообщением).\n"
         "<code>/plugin_vars ID</code> / <code>/plugin_var_delete ID KEY</code> — список/удаление.\n"
         "<code>/plugin_ai Название | задача</code> — AI (Premium, 2 успешных плагина в неделю).\n\n"
         "Правила:\n<code>.hello => world!</code>\n<code>contains: цена => Здравствуйте!</code>\n"
@@ -8720,6 +8747,33 @@ async def cmd_plugin_install(message: Message, command: CommandObject):
     )
 
 
+
+@router.message(Command("plugin_enable"))
+async def cmd_plugin_enable(message: Message, command: CommandObject):
+    pid = (command.args or "").strip()
+    result = await db_execute_strict(
+        "UPDATE bob_plugins SET enabled=1,updated_at=? WHERE id=? AND owner_id=? AND approved=1",
+        (utcnow().isoformat(),pid,message.from_user.id)
+    )
+    if not await db_fetchone("SELECT 1 FROM bob_plugins WHERE id=? AND owner_id=? AND approved=1",(pid,message.from_user.id)):
+        await message.answer("Плагин не найден или не одобрен.")
+        return
+    await message.answer("✅ Плагин включён.")
+
+
+@router.message(Command("plugin_disable"))
+async def cmd_plugin_disable(message: Message, command: CommandObject):
+    pid = (command.args or "").strip()
+    if not await db_fetchone("SELECT 1 FROM bob_plugins WHERE id=? AND owner_id=?",(pid,message.from_user.id)):
+        await message.answer("Плагин не найден.")
+        return
+    await db_execute_strict(
+        "UPDATE bob_plugins SET enabled=0,updated_at=? WHERE id=? AND owner_id=?",
+        (utcnow().isoformat(),pid,message.from_user.id)
+    )
+    await message.answer("⏸ Плагин выключен.")
+
+
 @router.message(Command("plugin_delete"))
 async def cmd_plugin_delete(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
@@ -8768,11 +8822,11 @@ def _plugin_secret_cipher():
 
 @router.message(Command("plugin_secret"))
 async def cmd_plugin_secret(message: Message, command: CommandObject):
-    args = (command.args or "").split(maxsplit=2)
-    if len(args) != 3:
-        await message.answer("Формат: <code>/plugin_secret ID KEY VALUE</code>. Значение не будет показано повторно.")
+    args = (command.args or "").split(maxsplit=1)
+    if len(args) != 2:
+        await message.answer("Формат: <code>/plugin_secret ID KEY</code> — затем отправь значение отдельным сообщением.")
         return
-    pid,key,value = args
+    pid,key = args
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,39}",key):
         await message.answer("Некорректное имя ключа.")
         return
@@ -8780,17 +8834,12 @@ async def cmd_plugin_secret(message: Message, command: CommandObject):
         await message.answer("Плагин не найден.")
         return
     try:
-        encrypted = _plugin_secret_cipher().encrypt(value.encode()).decode()
+        _plugin_secret_cipher()
     except Exception as error:
         await message.answer(esc(str(error)))
         return
-    await db_execute_strict(
-        """INSERT INTO bob_plugin_variables(plugin_id,owner_id,name,value,is_secret,updated_at)
-           VALUES(?,?,?,?,1,?) ON CONFLICT(plugin_id,owner_id,name) DO UPDATE SET
-           value=excluded.value,is_secret=1,updated_at=excluded.updated_at""",
-        (pid,message.from_user.id,key,encrypted,utcnow().isoformat())
-    )
-    await message.answer(f"🔐 Секрет <code>{key}</code> зашифрован и сохранён.")
+    plugin_secret_input_state[message.from_user.id] = {"plugin_id":pid,"key":key}
+    await message.answer("🔐 Отправь значение следующим сообщением. Бот попробует удалить сообщение сразу после сохранения. /cancel — отмена.")
 
 
 @router.message(Command("plugin_vars"))
