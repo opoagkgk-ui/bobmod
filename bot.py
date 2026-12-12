@@ -9436,7 +9436,7 @@ async def cmd_plugin_ai(message: Message, command: CommandObject):
         try:
             source = (await ask_ai(
                 "Создай только безопасные DSL/BobScript-правила BobMod: '.команда => ответ', 'contains/equals/startswith/regex: условие => ответ', "
-                "'ui:help => текст', 'ui:main =>' с title:, description: и button: Название | menu:help; аргументы {args}/{arg1}, фильтры и {calc: выражение}. Многострочные ответы допустимы. Никакого Python.\n"
+                "'ui:help => текст', 'ui:main =>' с title:, description:, button: Название | menu:help и row: для новой строки; аргументы {args}/{arg1}, фильтры и {calc: выражение}. Многострочные ответы допустимы. Никакого Python.\n"
                 f"Название: {name}\nЗадача: {description}",
                 system_prompt="Ты генерируешь только безопасные декларативные правила BobMod."
             )).strip()
