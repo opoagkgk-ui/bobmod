@@ -5816,7 +5816,7 @@ def dl_prompt_kb(token):
 
 
 def dl_prompt_text(url):
-    return f"🎬 <b>Загрузить видео?</b>\n<code>{esc(url[:80])}</code>"
+    return f"🎬 <b>Загрузить видео?</b>\n<code>{esc(url[:120])}</code>"
 
 
 async def dl_delete_prompt(bot: Bot, item, msg):
@@ -8826,7 +8826,7 @@ async def cmd_plugins(message: Message, command: CommandObject):
         for pid,name,description,author_id,version in public_rows:
             lines.append(
                 f"• <b>{esc(name)}</b> · v{version} · ID <code>{pid}</code>\n"
-                f"  {esc((description or 'Без описания')[:120])}\n"
+                f"  {esc((description or 'Без описания')[:80])}\n"
                 f"  Автор ID: <code>{author_id}</code>"
             )
             keyboard_rows.append([
