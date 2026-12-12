@@ -10233,3 +10233,7 @@ async def main():
             if db_client is not None:
                 db_client.close()
                 db_client = None
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
