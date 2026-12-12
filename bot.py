@@ -3114,6 +3114,57 @@ async def plugin_secret_input_early(message: Message):
         await message.answer("Не удалось сохранить секрет: " + esc(str(error)[:200]))
 
 
+
+@router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
+                F.func(lambda m: m.from_user and m.from_user.id in plugin_input_state))
+async def plugin_editor_input_early(message: Message):
+    uid = message.from_user.id
+    state = plugin_input_state.get(uid)
+    if not state:
+        return
+    try:
+        plugin_id = await save_plugin(
+            uid, state["name"], message.text or "",
+            plugin_id=state.get("plugin_id")
+        )
+        plugin_input_state.pop(uid, None)
+        await message.answer(
+            f"✅ Плагин сохранён и проверен. ID: <code>{plugin_id}</code>\n"
+            f"Публикация: <code>/plugin_public {plugin_id}</code>"
+        )
+    except Exception as error:
+        await message.answer("Проверка не пройдена: " + esc(str(error)[:300]) + "\nИсправь правила или /cancel.")
+
+
+@router.message(F.chat.type == "private", F.document,
+                F.func(lambda m: m.from_user and m.from_user.id in plugin_input_state))
+async def plugin_editor_document_early(message: Message, bot: Bot):
+    document = message.document
+    if not document.file_name or not document.file_name.lower().endswith(".py"):
+        await message.answer("Можно загрузить только .py-файл.")
+        return
+    if (document.file_size or 0) > PLUGIN_SOURCE_MAX:
+        await message.answer("Файл больше 8 КБ.")
+        return
+    state = plugin_input_state.get(message.from_user.id)
+    if not state:
+        return
+    try:
+        buffer = BytesIO()
+        await bot.download(document.file_id, destination=buffer)
+        source = buffer.getvalue().decode("utf-8-sig")
+        plugin_id = await save_plugin(
+            message.from_user.id, state["name"], source,
+            plugin_id=state.get("plugin_id")
+        )
+        plugin_input_state.pop(message.from_user.id, None)
+        await message.answer(f"✅ Файл проверен и сохранён. ID: <code>{plugin_id}</code>")
+    except UnicodeDecodeError:
+        await message.answer("Файл должен быть в UTF-8.")
+    except Exception as error:
+        await message.answer("Файл не прошёл проверку: " + esc(str(error)[:300]))
+
+
 @router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
                 F.func(lambda m: m.from_user and m.from_user.id in support_sessions
                        and not (m.from_user.id == owner_id and m.reply_to_message)))
@@ -8654,7 +8705,7 @@ def plugin_help_text():
     )
 
 
-@router.message(Command("plugins"))
+@router.message(Command("plugins"), F.chat.type == "private")
 async def cmd_plugins(message: Message):
     public_rows = await db_fetchall(
         "SELECT id,name,description,author_id,version FROM bob_plugins "
@@ -8688,7 +8739,7 @@ async def cmd_plugins(message: Message):
     await message.answer("\n".join(lines))
 
 
-@router.message(Command("plugin_create"))
+@router.message(Command("plugin_create"), F.chat.type == "private")
 async def cmd_plugin_create(message: Message, command: CommandObject):
     name = (command.args or "").strip()
     if not PLUGIN_NAME_RE.fullmatch(name):
@@ -8704,7 +8755,7 @@ async def cmd_plugin_create(message: Message, command: CommandObject):
     await message.answer("Пришли DSL-правила одним сообщением или .py-файлом. /cancel — отмена.")
 
 
-@router.message(Command("plugin_edit"))
+@router.message(Command("plugin_edit"), F.chat.type == "private")
 async def cmd_plugin_edit(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     row = await db_fetchone("SELECT name FROM bob_plugins WHERE id=? AND owner_id=?", (pid,message.from_user.id))
@@ -8715,7 +8766,7 @@ async def cmd_plugin_edit(message: Message, command: CommandObject):
     await message.answer("Пришли новые правила. Код будет проверен перед сохранением.")
 
 
-@router.message(Command("plugin_public"))
+@router.message(Command("plugin_public"), F.chat.type == "private")
 async def cmd_plugin_public(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     if not await db_fetchone(
@@ -8730,7 +8781,7 @@ async def cmd_plugin_public(message: Message, command: CommandObject):
     await message.answer("🌐 Плагин опубликован. Код доступен для просмотра всем.")
 
 
-@router.message(Command("plugin_private"))
+@router.message(Command("plugin_private"), F.chat.type == "private")
 async def cmd_plugin_private(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     if not await db_fetchone("SELECT 1 FROM bob_plugins WHERE id=? AND owner_id=?", (pid,message.from_user.id)):
@@ -8743,7 +8794,7 @@ async def cmd_plugin_private(message: Message, command: CommandObject):
     await message.answer("🔒 Плагин скрыт из каталога; установленные копии остаются.")
 
 
-@router.message(Command("plugin_view"))
+@router.message(Command("plugin_view"), F.chat.type == "private")
 async def cmd_plugin_view(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     row = await db_fetchone(
@@ -8761,7 +8812,7 @@ async def cmd_plugin_view(message: Message, command: CommandObject):
         await message.answer(f"<pre>{esc(source[offset:offset + 600])}</pre>")
 
 
-@router.message(Command("plugin_install"))
+@router.message(Command("plugin_install"), F.chat.type == "private")
 async def cmd_plugin_install(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     row = await db_fetchone(
@@ -8792,7 +8843,7 @@ async def cmd_plugin_install(message: Message, command: CommandObject):
 
 
 
-@router.message(Command("plugin_enable"))
+@router.message(Command("plugin_enable"), F.chat.type == "private")
 async def cmd_plugin_enable(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     result = await db_execute_strict(
@@ -8805,7 +8856,7 @@ async def cmd_plugin_enable(message: Message, command: CommandObject):
     await message.answer("✅ Плагин включён.")
 
 
-@router.message(Command("plugin_disable"))
+@router.message(Command("plugin_disable"), F.chat.type == "private")
 async def cmd_plugin_disable(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     if not await db_fetchone("SELECT 1 FROM bob_plugins WHERE id=? AND owner_id=?",(pid,message.from_user.id)):
@@ -8818,7 +8869,7 @@ async def cmd_plugin_disable(message: Message, command: CommandObject):
     await message.answer("⏸ Плагин выключен.")
 
 
-@router.message(Command("plugin_delete"))
+@router.message(Command("plugin_delete"), F.chat.type == "private")
 async def cmd_plugin_delete(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     if not await db_fetchone("SELECT 1 FROM bob_plugins WHERE id=? AND owner_id=?", (pid,message.from_user.id)):
@@ -8829,7 +8880,7 @@ async def cmd_plugin_delete(message: Message, command: CommandObject):
     await message.answer("Плагин удалён. Уже установленные копии не затронуты.")
 
 
-@router.message(Command("plugin_var"))
+@router.message(Command("plugin_var"), F.chat.type == "private")
 async def cmd_plugin_var(message: Message, command: CommandObject):
     args = (command.args or "").split(maxsplit=2)
     if len(args) != 3:
@@ -8864,7 +8915,7 @@ def _plugin_secret_cipher():
         raise RuntimeError("PLUGIN_SECRETS_KEY должен быть корректным ключом Fernet.")
 
 
-@router.message(Command("plugin_secret"))
+@router.message(Command("plugin_secret"), F.chat.type == "private")
 async def cmd_plugin_secret(message: Message, command: CommandObject):
     args = (command.args or "").split(maxsplit=1)
     if len(args) != 2:
@@ -8886,7 +8937,7 @@ async def cmd_plugin_secret(message: Message, command: CommandObject):
     await message.answer("🔐 Отправь значение следующим сообщением. Бот попробует удалить сообщение сразу после сохранения. /cancel — отмена.")
 
 
-@router.message(Command("plugin_vars"))
+@router.message(Command("plugin_vars"), F.chat.type == "private")
 async def cmd_plugin_vars(message: Message, command: CommandObject):
     pid = (command.args or "").strip()
     if not await db_fetchone("SELECT 1 FROM bob_plugins WHERE id=? AND owner_id=?", (pid,message.from_user.id)):
@@ -8902,7 +8953,7 @@ async def cmd_plugin_vars(message: Message, command: CommandObject):
     ) if rows else "Переменных нет."))
 
 
-@router.message(Command("plugin_var_delete"))
+@router.message(Command("plugin_var_delete"), F.chat.type == "private")
 async def cmd_plugin_var_delete(message: Message, command: CommandObject):
     args = (command.args or "").split(maxsplit=1)
     if len(args) != 2:
@@ -8919,7 +8970,7 @@ async def cmd_plugin_var_delete(message: Message, command: CommandObject):
     await message.answer("Переменная удалена (если существовала).")
 
 
-@router.message(Command("plugin_ai"))
+@router.message(Command("plugin_ai"), F.chat.type == "private")
 async def cmd_plugin_ai(message: Message, command: CommandObject):
     uid = message.from_user.id
     if not await is_premium(uid):
