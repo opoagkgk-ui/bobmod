@@ -8718,6 +8718,86 @@ def plugin_help_text():
     )
 
 
+
+@router.callback_query(F.data.startswith("plg:"))
+async def plugin_catalog_callback(call: CallbackQuery):
+    if not call.message:
+        await call.answer()
+        return
+    parts = (call.data or "").split(":")
+    if len(parts) < 3:
+        await call.answer("Некорректное действие.", show_alert=True)
+        return
+    action = parts[1]
+    pid = parts[2]
+    uid = call.from_user.id
+    if action == "vis":
+        if len(parts) != 4 or parts[3] not in ("public", "private"):
+            await call.answer("Некорректная видимость.", show_alert=True)
+            return
+        row = await db_fetchone(
+            "SELECT 1 FROM bob_plugins WHERE id=? AND owner_id=? AND approved=1",
+            (pid,uid)
+        )
+        if not row:
+            await call.answer("Плагин не найден или не одобрен.", show_alert=True)
+            return
+        await db_execute_strict(
+            "UPDATE bob_plugins SET visibility=?,updated_at=? WHERE id=? AND owner_id=?",
+            (parts[3],utcnow().isoformat(),pid,uid)
+        )
+        await call.answer("Опубликовано." if parts[3] == "public" else "Скрыто.")
+        await call.message.answer("Настройка видимости изменена. Обнови каталог командой /plugins.")
+        return
+    if action == "view":
+        row = await db_fetchone(
+            "SELECT name,description,source,visibility,owner_id,version FROM bob_plugins WHERE id=?",
+            (pid,)
+        )
+        if not row:
+            await call.answer("Плагин не найден.", show_alert=True)
+            return
+        name,description,source,visibility,plugin_owner,version = row
+        if plugin_owner != uid and visibility != "public":
+            await call.answer("Приватный исходник скрыт.", show_alert=True)
+            return
+        await call.answer()
+        await call.message.answer(f"🧩 <b>{esc(name)}</b> · v{version}\n{esc(description or '')}")
+        for offset in range(0,len(source),600):
+            await call.message.answer(f"<pre>{esc(source[offset:offset+600])}</pre>")
+        return
+    if action == "install":
+        row = await db_fetchone(
+            "SELECT name,description,source,author_id,version FROM bob_plugins "
+            "WHERE id=? AND visibility='public' AND approved=1 AND enabled=1",
+            (pid,)
+        )
+        if not row:
+            await call.answer("Публичный плагин не найден.", show_alert=True)
+            return
+        name,description,source,author_id,version = row
+        if await db_fetchone("SELECT 1 FROM bob_plugins WHERE owner_id=? AND origin_id=?",(uid,pid)):
+            await call.answer("Уже установлено.", show_alert=True)
+            return
+        count = int(await db_fetchval("SELECT COUNT(*) FROM bob_plugins WHERE owner_id=?",(uid,),0) or 0)
+        if count >= 50:
+            await call.answer("Лимит 50 плагинов.", show_alert=True)
+            return
+        new_id,now = secrets.token_hex(8),utcnow().isoformat()
+        await db_execute_strict(
+            """INSERT INTO bob_plugins(id,owner_id,name,description,source,visibility,enabled,approved,
+               version,author_id,origin_id,created_at,updated_at)
+               VALUES(?,?,?,?,?,'private',1,1,?,?,?,?,?)""",
+            (new_id,uid,name,description or "",source,version,author_id,pid,now,now)
+        )
+        await call.answer("Плагин установлен.")
+        await call.message.answer(
+            f"✅ Установлена приватная копия <b>{esc(name)}</b> · ID <code>{new_id}</code>."
+        )
+        return
+    await call.answer("Неизвестное действие.", show_alert=True)
+
+
 @router.message(Command("plugins"), F.chat.type == "private")
 async def cmd_plugins(message: Message, command: CommandObject):
     try:
@@ -8741,29 +8821,42 @@ async def cmd_plugins(message: Message, command: CommandObject):
         (message.from_user.id,)
     )
     lines = [f"🌐 <b>Публичный каталог</b> · страница {page}/{total_pages} · всего {total_public}"]
+    keyboard_rows = []
     if public_rows:
-        lines.extend(
-            f"• <b>{esc(name)}</b> · v{version} · ID <code>{pid}</code>\n"
-            f"  {esc((description or 'Без описания')[:120])}\n"
-            f"  Автор ID: <code>{author_id}</code>\n"
-            f"  Код: <code>/plugin_view {pid}</code> · Установка: <code>/plugin_install {pid}</code>"
-            for pid,name,description,author_id,version in public_rows
-        )
+        for pid,name,description,author_id,version in public_rows:
+            lines.append(
+                f"• <b>{esc(name)}</b> · v{version} · ID <code>{pid}</code>\n"
+                f"  {esc((description or 'Без описания')[:120])}\n"
+                f"  Автор ID: <code>{author_id}</code>"
+            )
+            keyboard_rows.append([
+                InlineKeyboardButton(text=f"Код: {name[:18]}", callback_data=f"plg:view:{pid}"),
+                InlineKeyboardButton(text="Установить", callback_data=f"plg:install:{pid}")
+            ])
     else:
         lines.append("Публичных плагинов пока нет.")
     lines.append("\n🧩 <b>Мои плагины</b>")
     if own_rows:
-        lines.extend(
-            f"• {esc(name)} · ID <code>{pid}</code> · {visibility} · "
-            f"{'включён' if enabled else 'выключен'} · v{version}"
-            for pid,name,visibility,enabled,version in own_rows
-        )
+        for pid,name,visibility,enabled,version in own_rows:
+            lines.append(
+                f"• {esc(name)} · ID <code>{pid}</code> · {visibility} · "
+                f"{'включён' if enabled else 'выключен'} · v{version}"
+            )
+            next_visibility = "private" if visibility == "public" else "public"
+            button_label = "Сделать приватным" if visibility == "public" else "Опубликовать"
+            keyboard_rows.append([
+                InlineKeyboardButton(
+                    text=f"{button_label}: {name[:18]}",
+                    callback_data=f"plg:vis:{pid}:{next_visibility}"
+                )
+            ])
     else:
         lines.append("У тебя пока нет плагинов.")
     if total_pages > 1:
         lines.append(f"\nСтраницы каталога: <code>/plugins 1</code> … <code>/plugins {total_pages}</code>")
     lines.append("\n" + plugin_help_text())
-    await message.answer("\n".join(lines))
+    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_rows) if keyboard_rows else None
+    await message.answer("\n".join(lines), reply_markup=keyboard)
 
 
 @router.message(Command("plugin_create"), F.chat.type == "private")
