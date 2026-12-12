@@ -3278,7 +3278,7 @@ async def receive_setting_value(message: Message):
             await message.answer("Можно загрузить только .py-файл.")
             return
         if (document.file_size or 0) > PLUGIN_SOURCE_MAX:
-            await message.answer("Файл больше 8 КБ.")
+            await message.answer("Файл больше 16 КБ.")
             return
         try:
             buffer = BytesIO()
@@ -8673,7 +8673,7 @@ def _plugin_safe_calc(expression, variables):
     import ast
     expression = str(expression)[:120].strip()
     tree = ast.parse(expression, mode="eval")
-    allowed = (ast.Expression, ast.Constant, ast.Name, ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub,
+    allowed = (ast.Expression, ast.Constant, ast.Name, ast.Load, ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub,
                ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.USub, ast.UAdd,
                ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
                ast.BoolOp, ast.And, ast.Or, ast.Not)
@@ -8889,7 +8889,7 @@ def plugin_help_text():
         "<code>/plugin_create Название</code> — создать; затем отправить DSL или .py-файл.\n"
         "<code>/plugin_edit ID</code> — изменить исходник; <code>/plugin_view ID</code> — посмотреть код.\n"
         "<code>/plugin_public ID</code> / <code>/plugin_private ID</code> — видимость.\n"
-        "<code>/plugin_install ID</code> — независимая копия; <code>/plugin_enable ID</code> / <code>/plugin_disable ID</code>; <code>/plugin_delete ID</code>.\n"
+        "<code>/plugin_install ID</code> — независимая копия; <code>/plugin_enable ID</code> / <code>/plugin_disable ID</code>; <code>/plugin_delete ID</code>; <code>/plugin_reset</code> — очистить свою библиотеку.\n"
         "<code>/plugin_var ID KEY VALUE</code> — переменная; <code>/plugin_secret ID KEY</code> — секрет (значение отправляется следующим сообщением).\n"
         "<code>/plugin_vars ID</code> / <code>/plugin_var_delete ID KEY</code> — список/удаление.\n"
         "<code>/plugin_ai Название | задача</code> — AI (Premium, 2 успешных плагина в неделю).\n\n"
@@ -9192,6 +9192,15 @@ async def cmd_plugin_delete(message: Message, command: CommandObject):
     await db_execute_strict("DELETE FROM bob_plugins WHERE id=? AND owner_id=?", (pid,message.from_user.id))
     await db_execute_strict("DELETE FROM bob_plugin_variables WHERE plugin_id=? AND owner_id=?", (pid,message.from_user.id))
     await message.answer("Плагин удалён. Уже установленные копии не затронуты.")
+
+
+@router.message(Command("plugin_reset"), F.chat.type == "private")
+async def cmd_plugin_reset(message: Message):
+    uid = message.from_user.id
+    count = int(await db_fetchval("SELECT COUNT(*) FROM bob_plugins WHERE owner_id=?", (uid,), 0) or 0)
+    await db_execute_strict("DELETE FROM bob_plugin_variables WHERE owner_id=?", (uid,))
+    await db_execute_strict("DELETE FROM bob_plugins WHERE owner_id=?", (uid,))
+    await message.answer(f"🧹 Библиотека очищена. Удалено плагинов: <b>{count}</b>. Теперь у тебя 0 плагинов.")
 
 
 @router.message(Command("plugin_var"), F.chat.type == "private")
