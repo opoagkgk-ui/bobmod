@@ -8562,8 +8562,8 @@ async def review_plugin_source(name, source):
     # Некоторые модели ошибочно добавляют DSL-префикс к вердикту.
     # Принимаем только конкретную известную обёртку и только явный APPROVED.
     verdict = verdict.strip().strip("`").strip()
-    verdict = re.sub(r"^\\.review\\s*=>\\s*", "", verdict, count=1, flags=re.I)
-    if not re.fullmatch(r"APPROVED(?:\\s*[:—-]\\s*[^\\r\\n]{1,200})?", verdict, flags=re.I):
+    verdict = re.sub(r"^\.review\s*=>\s*", "", verdict, count=1, flags=re.I)
+    if not re.fullmatch(r"APPROVED(?:\s*[:—-]\s*[^\r\n]{1,200})?", verdict, flags=re.I):
         raise ValueError("AI-проверка не одобрила код: " + (verdict[:220] or "нет вердикта"))
 
 
