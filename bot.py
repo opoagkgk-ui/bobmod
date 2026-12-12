@@ -10226,3 +10226,10 @@ async def main():
             "business_connection", "business_message",
             "edited_business_message", "deleted_business_messages"
         ])
+    finally:
+        try:
+            await bot_ref.session.close()
+        finally:
+            if db_client is not None:
+                db_client.close()
+                db_client = None
