@@ -8520,12 +8520,23 @@ _plugin_ai_locks = {}
 
 
 def _parse_plugin_main_ui(response):
-    config = {"title": "", "description": "", "buttons": []}
+    config = {"title": "", "description": "", "rows": []}
+    current_row = []
+    button_count = 0
+
+    def flush_row():
+        nonlocal current_row
+        if current_row:
+            config["rows"].append(current_row)
+            current_row = []
+
     for raw in response.splitlines():
         line = raw.strip()
         if not line:
             continue
-        if line.lower().startswith("title:"):
+        if line.lower() == "row:":
+            flush_row()
+        elif line.lower().startswith("title:"):
             config["title"] = line.split(":", 1)[1].strip()[:100]
         elif line.lower().startswith("description:"):
             config["description"] = line.split(":", 1)[1].strip()[:500]
@@ -8538,14 +8549,18 @@ def _parse_plugin_main_ui(response):
                 raise ValueError("Название кнопки должно быть от 1 до 32 символов.")
             if callback_data not in PLUGIN_UI_CALLBACKS:
                 raise ValueError(f"Недоступное действие кнопки: {callback_data}")
-            config["buttons"].append((label, callback_data))
-            if len(config["buttons"]) > 10:
+            current_row.append((label, callback_data))
+            button_count += 1
+            if button_count > 10:
                 raise ValueError("В меню можно добавить не более 10 кнопок.")
+            if len(current_row) >= 2:
+                flush_row()
         else:
-            raise ValueError("В ui:main доступны только title:, description: и button:.")
+            raise ValueError("В ui:main доступны только title:, description:, row: и button:.")
+    flush_row()
     if not config["title"]:
         raise ValueError("В ui:main обязательно укажи title: Заголовок меню.")
-    if not config["buttons"]:
+    if not config["rows"]:
         raise ValueError("В ui:main добавь хотя бы одну кнопку button: Название | menu:help.")
     return config
 
@@ -8890,13 +8905,11 @@ async def resolve_main_menu(owner_uid):
                 if rule["kind"] != "ui" or rule["trigger"] != "main":
                     continue
                 config = _parse_plugin_main_ui(rule["response"])
-                buttons = config["buttons"]
-                keyboard_rows = []
-                for index in range(0, len(buttons), 2):
-                    keyboard_rows.append([
-                        InlineKeyboardButton(text=label, callback_data=callback_data)
-                        for label, callback_data in buttons[index:index + 2]
-                    ])
+                keyboard_rows = [
+                    [InlineKeyboardButton(text=label, callback_data=callback_data)
+                     for label, callback_data in row]
+                    for row in config["rows"]
+                ]
                 menu_text = f"<b>{esc(config['title'])}</b>"
                 if config["description"]:
                     menu_text += "\n\n" + esc(config["description"])
@@ -8994,7 +9007,7 @@ def plugin_help_text():
         "Многострочный ответ: <code>.hello =></code> и строки с отступом; можно также использовать <code>\\n</code>.\n"
         "Аргументы: <code>{args}</code>, <code>{arg1}</code> … <code>{arg10}</code>. Фильтры: <code>.hello => {args | bold}</code> или <code>.hello текст | mono</code>.\n"
         "BobScript: <code>{calc: 2 + 3 * 4}</code> — арифметика; <code>{if: arg1 == \"да\" ? \"Да!\" : \"Нет\"}</code> — условие. UI: <code>ui:help => своё меню помощи</code>, <code>ui:ping => свой ответ</code>, <code>ui:id => свой шаблон с {chat.id}</code>.\n"
-        "Своё меню: <code>ui:main =></code>, затем <code>title: LoveMod</code>, <code>description: Привет!</code> и кнопки <code>button: ❤️ Любовь | menu:premium</code>. Доступны menu:premium/settings/ref/ai/clicker/media/help/support, ag:menu и spin:start. Кнопки идут по две в строке.\n"
+        "Своё меню: <code>ui:main =></code>, затем <code>title: LoveMod</code>, <code>description: Привет!</code> и кнопки <code>button: ❤️ Любовь | menu:premium</code>. Доступны menu:premium/settings/ref/ai/clicker/media/help/support, ag:menu и spin:start. По умолчанию кнопки группируются по две; <code>row:</code> начинает новую строку.\n"
         "Лимиты: 50 правил на плагин, 16 КБ исходника, ответ правила до 2000 символов.\n"
         "Переменная в ответе: <code>.hello => Привет, ${GREETING}</code>; секреты не подставляются в сообщения.\n\n"
         "Данные Telegram (не БД): <code>{user.id}</code>, <code>{user.name}</code>, "
