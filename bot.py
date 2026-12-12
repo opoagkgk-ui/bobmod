@@ -3080,6 +3080,40 @@ async def cb_support_action(call: CallbackQuery):
     await call.answer()
 
 
+
+@router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
+                F.func(lambda m: m.from_user and m.from_user.id in plugin_secret_input_state))
+async def plugin_secret_input_early(message: Message):
+    state = plugin_secret_input_state.get(message.from_user.id)
+    if not state:
+        return
+    try:
+        if not await db_fetchone(
+            "SELECT 1 FROM bob_plugins WHERE id=? AND owner_id=?",
+            (state["plugin_id"],message.from_user.id)
+        ):
+            plugin_secret_input_state.pop(message.from_user.id,None)
+            await message.answer("Плагин уже удалён. Секрет не сохранён.")
+            return
+        encrypted = _plugin_secret_cipher().encrypt(message.text.encode()).decode()
+        await db_execute_strict(
+            """INSERT INTO bob_plugin_variables(plugin_id,owner_id,name,value,is_secret,updated_at)
+               VALUES(?,?,?,?,1,?) ON CONFLICT(plugin_id,owner_id,name) DO UPDATE SET
+               value=excluded.value,is_secret=1,updated_at=excluded.updated_at""",
+            (state["plugin_id"],message.from_user.id,state["key"],encrypted,utcnow().isoformat())
+        )
+        plugin_secret_input_state.pop(message.from_user.id,None)
+        try:
+            await message.delete()
+            await message.answer(f"🔐 Секрет <code>{esc(state['key'])}</code> сохранён; сообщение удалено.")
+        except Exception:
+            await message.answer(
+                f"🔐 Секрет <code>{esc(state['key'])}</code> сохранён, но сообщение не удалось удалить. Удали его вручную."
+            )
+    except Exception as error:
+        await message.answer("Не удалось сохранить секрет: " + esc(str(error)[:200]))
+
+
 @router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
                 F.func(lambda m: m.from_user and m.from_user.id in support_sessions
                        and not (m.from_user.id == owner_id and m.reply_to_message)))
@@ -8424,10 +8458,10 @@ def parse_plugin_source(source):
         match = PLUGIN_RULE_RE.fullmatch(line)
         if match:
             command = match.group(1).lower()
-            if command in PLUGIN_RESERVED_COMMANDS:
-                raise ValueError(f"Команда .{command} уже занята BobMod.")
             if command in PLUGIN_PREMIUM_COMMANDS:
                 raise ValueError(f"Команда .{command} повторяет функцию Premium: {PLUGIN_PREMIUM_COMMANDS[command]}.")
+            if command in PLUGIN_RESERVED_COMMANDS:
+                raise ValueError(f"Команда .{command} уже занята BobMod.")
             rules.append({"kind": "command", "trigger": command, "response": match.group(2)})
             continue
         match = PLUGIN_MATCH_RE.fullmatch(line)
@@ -8552,7 +8586,7 @@ async def run_owner_plugins(message, owner_uid, bot):
         return False
     is_owner = message.from_user.id == owner_uid
     rows = await db_fetchall(
-        "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at",
+        "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at LIMIT 50",
         (owner_uid,)
     )
     incoming = message.text.strip().casefold()
@@ -8660,6 +8694,12 @@ async def cmd_plugin_create(message: Message, command: CommandObject):
     if not PLUGIN_NAME_RE.fullmatch(name):
         await message.answer("Название: 2–40 символов. Пример: <code>/plugin_create Приветствие</code>")
         return
+    count = int(await db_fetchval(
+        "SELECT COUNT(*) FROM bob_plugins WHERE owner_id=?", (message.from_user.id,), 0
+    ) or 0)
+    if count >= 50:
+        await message.answer("Можно хранить не более 50 плагинов на одного владельца.")
+        return
     plugin_input_state[message.from_user.id] = {"name": name, "plugin_id": None}
     await message.answer("Пришли DSL-правила одним сообщением или .py-файлом. /cancel — отмена.")
 
@@ -8734,6 +8774,10 @@ async def cmd_plugin_install(message: Message, command: CommandObject):
     name,description,source,author_id,version = row
     if await db_fetchone("SELECT 1 FROM bob_plugins WHERE owner_id=? AND origin_id=?", (message.from_user.id,pid)):
         await message.answer("Копия уже установлена.")
+        return
+    count = int(await db_fetchval("SELECT COUNT(*) FROM bob_plugins WHERE owner_id=?", (message.from_user.id,), 0) or 0)
+    if count >= 50:
+        await message.answer("Достигнут лимит: 50 плагинов на владельца.")
         return
     new_id,now = secrets.token_hex(8),utcnow().isoformat()
     await db_execute_strict(
