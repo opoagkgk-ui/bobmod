@@ -8695,7 +8695,10 @@ def _plugin_safe_calc(expression, variables):
             a, b = ev(node.left), ev(node.right)
             if isinstance(node.op, ast.Add): value = a + b
             elif isinstance(node.op, ast.Sub): value = a - b
-            elif isinstance(node.op, ast.Mult): value = a * b
+            elif isinstance(node.op, ast.Mult):
+                if isinstance(a, str) or isinstance(b, str):
+                    raise ValueError("Умножение строк запрещено")
+                value = a * b
             elif isinstance(node.op, ast.Div): value = a / b
             elif isinstance(node.op, ast.FloorDiv): value = a // b
             elif isinstance(node.op, ast.Mod): value = a % b
