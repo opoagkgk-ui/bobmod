@@ -3144,7 +3144,7 @@ async def plugin_editor_document_early(message: Message, bot: Bot):
         await message.answer("Можно загрузить только .py-файл.")
         return
     if (document.file_size or 0) > PLUGIN_SOURCE_MAX:
-        await message.answer("Файл больше 8 КБ.")
+        await message.answer("Файл больше 16 КБ.")
         return
     state = plugin_input_state.get(message.from_user.id)
     if not state:
@@ -7569,6 +7569,10 @@ async def business_commands(message: Message, bot: Bot):
 
     try:
         if cmd == ".help":
+            custom_ui = await render_plugin_ui_response(owner_uid, "help", message, bot)
+            if custom_ui:
+                await edit(custom_ui)
+                return
             await edit(
                 "<tg-emoji emoji-id='5445223416917422632'>🤖</tg-emoji> <b>BobMod команды</b>\n"
                 "─────────────\n"
@@ -7589,7 +7593,8 @@ async def business_commands(message: Message, bot: Bot):
                 "<code>.note</code> · <code>.id</code> · <code>.ping</code> · <code>.game</code>"
             )
         elif cmd == ".ping":
-            await edit("🏓 <b>Бот работает</b>")
+            custom_ui = await render_plugin_ui_response(owner_uid, "ping", message, bot)
+            await edit(custom_ui or "🏓 <b>Бот работает</b>")
         elif cmd == ".id":
             await edit(
                 f"🆔 ID чата: <code>{chat_id}</code>\n"
@@ -8486,11 +8491,12 @@ async def business_connection_handler(connection: BusinessConnection, bot: Bot):
 # SAFE DECLARATIVE PLUGINS — user Python is NEVER executed.
 # ============================================================
 
-PLUGIN_SOURCE_MAX = 8000
-PLUGIN_RULES_MAX = 30
+PLUGIN_SOURCE_MAX = 16000
+PLUGIN_RULES_MAX = 50
 PLUGIN_NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9 _-]{2,40}$")
-PLUGIN_RULE_RE = re.compile(r"^\.([a-zA-Z0-9_]{1,32})\s*=>\s*(.{1,1000})$")
-PLUGIN_MATCH_RE = re.compile(r"^(contains|equals):\s*(.{1,120})\s*=>\s*(.{1,1000})$", re.I)
+PLUGIN_RULE_RE = re.compile(r"^\.([a-zA-Z0-9_]{1,32})\s*=>\s*(.*)$")
+PLUGIN_MATCH_RE = re.compile(r"^(contains|equals|startswith|regex):\s*(.{1,120}?)\s*=>\s*(.*)$", re.I)
+PLUGIN_UI_RE = re.compile(r"^ui:(help|ping)\s*=>\s*(.*)$", re.I)
 PLUGIN_RESERVED_COMMANDS = {
     "help", "whois", "mute", "unmute", "muted", "id", "ping", "note", "game", "nomute",
     "strike", "save", "music", "pub", "fake", "fx", "circle", "anim", "ai", "qr", "stt",
@@ -8503,34 +8509,79 @@ plugin_secret_input_state = {}
 _plugin_ai_locks = {}
 
 
+def _plugin_header(line):
+    return bool(PLUGIN_RULE_RE.fullmatch(line) or PLUGIN_MATCH_RE.fullmatch(line)
+                or PLUGIN_UI_RE.fullmatch(line))
+
+
 def parse_plugin_source(source):
     if not isinstance(source, str):
         raise ValueError("Исходник должен быть текстом.")
     source = source.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not source or len(source) > PLUGIN_SOURCE_MAX:
-        raise ValueError(f"Код должен быть от 1 до {PLUGIN_SOURCE_MAX} символов.")
+        raise ValueError(f"Исходник должен быть от 1 до {PLUGIN_SOURCE_MAX} символов.")
     if re.search(r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|AIza[0-9A-Za-z_-]{30,}|Bearer\s+[A-Za-z0-9._-]{20,})", source):
         raise ValueError("Похоже, в исходнике указан API-ключ. Удали его из кода и сохрани через /plugin_secret.")
+    lines = source.split("\n")
     rules = []
-    for line_no, raw in enumerate(source.split("\n"), 1):
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
         line = raw.strip()
+        i += 1
         if not line or line.startswith("#"):
             continue
         match = PLUGIN_RULE_RE.fullmatch(line)
         if match:
-            command = match.group(1).lower()
+            command, response = match.group(1).lower(), match.group(2)
             if command in PLUGIN_PREMIUM_COMMANDS:
                 raise ValueError(f"Команда .{command} повторяет функцию Premium: {PLUGIN_PREMIUM_COMMANDS[command]}.")
             if command in PLUGIN_RESERVED_COMMANDS:
                 raise ValueError(f"Команда .{command} уже занята BobMod.")
-            rules.append({"kind": "command", "trigger": command, "response": match.group(2)})
-            continue
-        match = PLUGIN_MATCH_RE.fullmatch(line)
-        if match:
-            rules.append({"kind": match.group(1).lower(), "trigger": match.group(2).strip().casefold(),
-                          "response": match.group(3)})
-            continue
-        raise ValueError(f"Строка {line_no} не распознана. Пример: <code>.hello => world!</code>")
+            kind, trigger = "command", command
+        else:
+            match = PLUGIN_UI_RE.fullmatch(line)
+            if match:
+                kind, trigger, response = "ui", match.group(1).lower(), match.group(2)
+            else:
+                match = PLUGIN_MATCH_RE.fullmatch(line)
+                if not match:
+                    raise ValueError(
+                        f"Строка {i} не распознана. Примеры: <code>.hello => Привет, {{args}}!</code> "
+                        "или <code>startswith: привет => Здравствуйте!</code>."
+                    )
+                kind, trigger, response = match.group(1).lower(), match.group(2).strip(), match.group(3)
+                if kind == "regex":
+                    if (len(trigger) > 100 or re.search(r"\\[1-9]|\(\?[=!<]|\([^)]*[+*][^)]*\)[+*{]", trigger)
+                            or re.search(r"\.\*[+*]|\.\+[+*]", trigger)):
+                        raise ValueError("Regex слишком сложный или небезопасный.")
+                    try:
+                        re.compile(trigger, re.I)
+                    except re.error as error:
+                        raise ValueError(f"Некорректный regex: {error}")
+        if response.strip() in ("...", ""):
+            block = []
+            while i < len(lines):
+                nxt = lines[i]
+                if nxt.strip() == "...":
+                    i += 1
+                    break
+                if _plugin_header(nxt.strip()):
+                    break
+                if nxt.strip() or block:
+                    block.append(nxt[2:] if nxt.startswith("  ") else nxt.lstrip())
+                i += 1
+            response = "\n".join(block).rstrip()
+        else:
+            response = response.replace(r"\n", "\n")
+        if not response.strip():
+            raise ValueError(f"Пустой ответ в правиле {trigger}.")
+        if len(response) > 2000:
+            raise ValueError("Ответ одного правила не может быть длиннее 2000 символов.")
+        if kind in ("contains", "equals", "startswith") and len(trigger) > 120:
+            raise ValueError("Условие слишком длинное.")
+        rules.append({"kind": kind, "trigger": trigger.casefold() if kind != "regex" else trigger,
+                      "response": response})
     if not rules:
         raise ValueError("Добавь хотя бы одно правило.")
     if len(rules) > PLUGIN_RULES_MAX:
@@ -8618,35 +8669,148 @@ def _plugin_telegram_values(message):
     }
 
 
-async def render_plugin_response(template, message, bot, plugin_id, owner_uid):
+def _plugin_safe_calc(expression, variables):
+    import ast
+    expression = str(expression)[:120].strip()
+    tree = ast.parse(expression, mode="eval")
+    allowed = (ast.Expression, ast.Constant, ast.Name, ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub,
+               ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.USub, ast.UAdd,
+               ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+               ast.BoolOp, ast.And, ast.Or, ast.Not)
+    nodes = list(ast.walk(tree))
+    if len(nodes) > 40 or any(not isinstance(node, allowed) for node in nodes):
+        raise ValueError("Недопустимое выражение")
+    def ev(node):
+        if isinstance(node, ast.Expression): return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool)): return node.value
+        if isinstance(node, ast.Name):
+            if node.id not in variables: raise ValueError("Неизвестная переменная")
+            return variables[node.id]
+        if isinstance(node, ast.UnaryOp):
+            value = ev(node.operand)
+            if isinstance(node.op, ast.Not): return not value
+            if isinstance(node.op, ast.USub): return -value
+            return +value
+        if isinstance(node, ast.BinOp):
+            a, b = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Add): value = a + b
+            elif isinstance(node.op, ast.Sub): value = a - b
+            elif isinstance(node.op, ast.Mult): value = a * b
+            elif isinstance(node.op, ast.Div): value = a / b
+            elif isinstance(node.op, ast.FloorDiv): value = a // b
+            elif isinstance(node.op, ast.Mod): value = a % b
+            elif isinstance(node.op, ast.Pow):
+                if abs(float(b)) > 8: raise ValueError("Слишком большая степень")
+                value = a ** b
+            else: raise ValueError("Операция запрещена")
+            if isinstance(value, (int, float)) and abs(value) > 10**12: raise ValueError("Результат слишком большой")
+            return value
+        if isinstance(node, ast.Compare):
+            left = ev(node.left)
+            for op, right_node in zip(node.ops, node.comparators):
+                right = ev(right_node)
+                ok = (left == right if isinstance(op, ast.Eq) else left != right if isinstance(op, ast.NotEq)
+                      else left < right if isinstance(op, ast.Lt) else left <= right if isinstance(op, ast.LtE)
+                      else left > right if isinstance(op, ast.Gt) else left >= right)
+                if not ok: return False
+                left = right
+            return True
+        if isinstance(node, ast.BoolOp):
+            vals = [bool(ev(x)) for x in node.values]
+            return all(vals) if isinstance(node.op, ast.And) else any(vals)
+        raise ValueError("Выражение запрещено")
+    return str(ev(tree))[:100]
+
+
+def _plugin_filter(value, filters):
+    import unicodedata
+    small = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ")
+    text = str(value)
+    for name in filters:
+        name = name.strip().lower()
+        if name == "ascii":
+            text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+        elif name == "smallcaps":
+            text = text.translate(small)
+        elif name in ("mono", "bold", "italic"):
+            text = f"<{ 'code' if name == 'mono' else 'b' if name == 'bold' else 'i' }>{esc(text)}</{ 'code' if name == 'mono' else 'b' if name == 'bold' else 'i' }>"
+            return text
+        else:
+            raise ValueError(f"Неизвестный фильтр: {name}")
+    return esc(text)
+
+
+async def render_plugin_response(template, message, bot, plugin_id, owner_uid, args_text="", filters=None):
     values = _plugin_telegram_values(message)
+    args_text = (args_text or "")[:1000]
+    arg_values = args_text.split()
+    values["args"] = args_text
+    for index in range(10):
+        values[f"arg{index + 1}"] = arg_values[index] if index < len(arg_values) else ""
     variables = await db_fetchall(
         "SELECT name,value FROM bob_plugin_variables WHERE plugin_id=? AND owner_id=? AND is_secret=0",
         (plugin_id, owner_uid)
     )
     for variable_name, variable_value in variables:
-        template = template.replace("${" + str(variable_name) + "}", str(variable_value)[:1000])
+        template = template.replace(" + str(variable_name) + ", str(variable_value)[:1000])
     if "{telegram.member_count}" in template:
         try:
             if message.chat.type not in ("group", "supergroup"):
                 raise RuntimeError()
-            values["telegram.member_count"] = str(await asyncio.wait_for(bot.get_chat_member_count(message.chat.id), timeout=5))
+            values["telegram.member_count"] = str(await asyncio.wait_for(bot.get_chat_member_count(message.chat.id), timeout=3))
         except Exception:
-            values["telegram.member_count"] = "недоступно через Telegram API"
+            values["telegram.member_count"] = "недоступно"
     if "{telegram.admins}" in template:
         try:
             if message.chat.type not in ("group", "supergroup"):
                 raise RuntimeError()
-            admins = await asyncio.wait_for(bot.get_chat_administrators(message.chat.id), timeout=5)
-            values["telegram.admins"] = ", ".join(
-                f"{item.user.full_name} ({item.user.id})" for item in admins[:25]
-            ) or "список пуст"
+            admins = await asyncio.wait_for(bot.get_chat_administrators(message.chat.id), timeout=3)
+            values["telegram.admins"] = ", ".join(f"{item.user.full_name} ({item.user.id})" for item in admins[:25]) or "список пуст"
         except Exception:
-            values["telegram.admins"] = "нет доступа к списку администраторов"
-    rendered = esc(template)
-    for key, value in values.items():
-        rendered = rendered.replace("{" + key + "}", esc(value))
-    return re.sub(r"\{[a-zA-Z0-9_.]+\}", "—", rendered)[:1000]
+            values["telegram.admins"] = "нет доступа"
+    if filters:
+        values["args"] = _plugin_filter(values["args"], filters)
+    safe_template = template.replace(r"\n", "\n")
+    marker_values = {}
+    def replace_token(match):
+        key, filter_spec = match.group(1), match.group(2)
+        if key.startswith("calc:"):
+            try:
+                raw = _plugin_safe_calc(key[5:], {f"arg{i+1}": (arg_values[i] if i < len(arg_values) else "")
+                                                   for i in range(10)})
+                rendered = esc(raw)
+            except Exception:
+                rendered = "—"
+        elif key in values:
+            rendered = esc(values[key])
+        else:
+            rendered = "—"
+        if filter_spec and key in values:
+            try: rendered = _plugin_filter(values[key], [x.strip() for x in filter_spec.split("|")])
+            except Exception: rendered = "—"
+        marker = f"__BOBPLUGIN_{len(marker_values)}__"
+        marker_values[marker] = rendered
+        return marker
+    safe_template = re.sub(r"\{([a-zA-Z0-9_.]+|calc:[^{}]{1,120})(?:\s*\|\s*([a-z, |]+))?\}", replace_token, safe_template)
+    rendered = esc(safe_template)
+    for marker, value in marker_values.items():
+        rendered = rendered.replace(marker, value)
+    return rendered[:3500]
+
+
+async def render_plugin_ui_response(owner_uid, screen, message, bot):
+    rows = await db_fetchall(
+        "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at LIMIT 50",
+        (owner_uid,)
+    )
+    for plugin_id, source in rows:
+        try:
+            for rule in parse_plugin_source(source):
+                if rule["kind"] == "ui" and rule["trigger"] == screen:
+                    return await render_plugin_response(rule["response"], message, bot, plugin_id, owner_uid)
+        except Exception:
+            log.exception("UI plugin parse failed: %s", plugin_id)
+    return None
 
 
 async def run_owner_plugins(message, owner_uid, bot):
@@ -8657,7 +8821,17 @@ async def run_owner_plugins(message, owner_uid, bot):
         "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at LIMIT 50",
         (owner_uid,)
     )
-    incoming = message.text.strip().casefold()
+    raw_incoming = message.text.strip()
+    command_parts = raw_incoming.split(maxsplit=1)
+    command_token = command_parts[0].casefold() if command_parts else ""
+    raw_args = command_parts[1] if len(command_parts) > 1 else ""
+    filters = []
+    if "|" in raw_args:
+        raw_args, filter_text = raw_args.rsplit("|", 1)
+        filters = [x.strip().lower() for x in filter_text.split("|") if x.strip()]
+        if any(x not in {"ascii", "mono", "italic", "bold", "smallcaps"} for x in filters):
+            filters = []
+    incoming = raw_incoming.casefold()
     for plugin_id, source in rows:
         try:
             rules = parse_plugin_source(source)
@@ -8666,17 +8840,27 @@ async def run_owner_plugins(message, owner_uid, bot):
             await db_execute("UPDATE bob_plugins SET enabled=0 WHERE id=? AND owner_id=?", (plugin_id, owner_uid))
             continue
         for rule in rules:
-            if rule["kind"] == "command":
-                matched = is_owner and incoming == "." + rule["trigger"]
-            elif rule["kind"] == "equals":
-                matched = (not is_owner) and incoming == rule["trigger"]
+            kind, trigger = rule["kind"], rule["trigger"]
+            if kind == "ui":
+                continue
+            if kind == "command":
+                matched = is_owner and command_token == "." + trigger
+            elif kind == "equals":
+                matched = (not is_owner) and incoming == trigger
+            elif kind == "contains":
+                matched = (not is_owner) and trigger in incoming
+            elif kind == "startswith":
+                matched = (not is_owner) and incoming.startswith(trigger)
+            elif kind == "regex":
+                matched = (not is_owner) and bool(re.search(trigger, message.text[:1000], re.I))
             else:
-                matched = (not is_owner) and rule["trigger"] in incoming
+                matched = False
             if not matched:
                 continue
-            response = await render_plugin_response(rule["response"], message, bot, plugin_id, owner_uid)
+            response = await render_plugin_response(rule["response"], message, bot, plugin_id, owner_uid,
+                                                    raw_args.strip(), filters)
             try:
-                if rule["kind"] == "command":
+                if kind == "command":
                     await bot.edit_message_text(
                         chat_id=message.chat.id, message_id=message.message_id, text=response,
                         business_connection_id=message.business_connection_id
@@ -8689,7 +8873,7 @@ async def run_owner_plugins(message, owner_uid, bot):
                     )
             except Exception:
                 log.exception("Plugin %s response failed", plugin_id)
-                if rule["kind"] == "command":
+                if kind == "command":
                     try:
                         await bot.send_message(message.chat.id, response,
                             business_connection_id=message.business_connection_id)
@@ -8709,8 +8893,11 @@ def plugin_help_text():
         "<code>/plugin_var ID KEY VALUE</code> — переменная; <code>/plugin_secret ID KEY</code> — секрет (значение отправляется следующим сообщением).\n"
         "<code>/plugin_vars ID</code> / <code>/plugin_var_delete ID KEY</code> — список/удаление.\n"
         "<code>/plugin_ai Название | задача</code> — AI (Premium, 2 успешных плагина в неделю).\n\n"
-        "Правила:\n<code>.hello => world!</code>\n<code>contains: цена => Здравствуйте!</code>\n"
-        "<code>equals: привет => Привет!</code>\n"
+        "Правила:\n<code>.hello => Привет, {args}!</code>\n<code>contains: цена => Здравствуйте!</code>\n"
+        "<code>equals: привет => Привет!</code> · <code>startswith: привет => Привет!</code> · <code>regex: ^цена\\s+\\d+ => {args}</code>\n"
+        "Многострочный ответ: <code>.hello =></code> и строки с отступом; можно также использовать <code>\\n</code>.\n"
+        "Аргументы: <code>{args}</code>, <code>{arg1}</code> … <code>{arg10}</code>. Фильтры: <code>.hello => {args | bold}</code> или <code>.hello текст | mono</code>.\n"
+        "BobScript: <code>{calc: 2 + 3 * 4}</code> — безопасная арифметика без запуска Python. UI: <code>ui:help => своё меню помощи</code>, <code>ui:ping => свой ответ</code>.\n"
         "Переменная в ответе: <code>.hello => Привет, ${GREETING}</code>; секреты не подставляются в сообщения.\n\n"
         "Данные Telegram (не БД): <code>{user.id}</code>, <code>{user.name}</code>, "
         "<code>{user.username}</code>, <code>{user.language}</code>, <code>{user.is_bot}</code>, "
@@ -8719,7 +8906,7 @@ def plugin_help_text():
         "<code>{message.text}</code>, <code>{message.date}</code>, <code>{reply.user.id}</code>, "
         "<code>{reply.user.name}</code>, <code>{reply.user.username}</code>, <code>{reply.text}</code>, "
         "<code>{telegram.member_count}</code>, <code>{telegram.admins}</code>.\n"
-        "Системные команды BobMod зарезервированы. Произвольный Python и произвольные HTTP-запросы не запускаются. "
+        "Системные команды BobMod зарезервированы. BobScript поддерживает только безопасные выражения и фильтры; произвольный Python, HTTP-запросы, файлы и системные команды не запускаются. "
         "Секреты шифруются при наличии пакета cryptography и переменной окружения PLUGIN_SECRETS_KEY (Fernet); "
         "секреты не копируются при установке и не подставляются в ответы."
     )
@@ -9128,8 +9315,8 @@ async def cmd_plugin_ai(message: Message, command: CommandObject):
         await message.answer("Создаю и проверяю безопасные правила…")
         try:
             source = (await ask_ai(
-                "Создай только DSL-правила BobMod: '.команда => ответ', 'contains: фраза => ответ', "
-                "'equals: фраза => ответ'. Только правила, без Python.\n"
+                "Создай только безопасные DSL/BobScript-правила BobMod: '.команда => ответ', 'contains/equals/startswith/regex: условие => ответ', "
+                "'ui:help => текст', аргументы {args}/{arg1}, фильтры и {calc: выражение}. Многострочные ответы допустимы. Никакого Python.\n"
                 f"Название: {name}\nЗадача: {description}",
                 system_prompt="Ты генерируешь только безопасные декларативные правила BobMod."
             )).strip()
