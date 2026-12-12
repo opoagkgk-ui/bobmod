@@ -8895,7 +8895,7 @@ async def resolve_main_menu(owner_uid):
                     ])
                 menu_text = f"<b>{esc(config['title'])}</b>"
                 if config["description"]:
-                    menu_text += "\\n\\n" + esc(config["description"])
+                    menu_text += "\n\n" + esc(config["description"])
                 return menu_text, InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
         except Exception:
             log.exception("Custom main menu failed for plugin %s", plugin_id)
@@ -8990,6 +8990,7 @@ def plugin_help_text():
         "Многострочный ответ: <code>.hello =></code> и строки с отступом; можно также использовать <code>\\n</code>.\n"
         "Аргументы: <code>{args}</code>, <code>{arg1}</code> … <code>{arg10}</code>. Фильтры: <code>.hello => {args | bold}</code> или <code>.hello текст | mono</code>.\n"
         "BobScript: <code>{calc: 2 + 3 * 4}</code> — арифметика; <code>{if: arg1 == \"да\" ? \"Да!\" : \"Нет\"}</code> — условие. UI: <code>ui:help => своё меню помощи</code>, <code>ui:ping => свой ответ</code>.\n"
+        "Своё меню: <code>ui:main =></code>, затем <code>title: LoveMod</code>, <code>description: Привет!</code> и кнопки <code>button: ❤️ Любовь | menu:premium</code>. Доступны menu:premium/settings/ref/ai/clicker/media/help/support, ag:menu и spin:start. Кнопки идут по две в строке.\n"
         "Лимиты: 50 правил на плагин, 16 КБ исходника, ответ правила до 2000 символов.\n"
         "Переменная в ответе: <code>.hello => Привет, ${GREETING}</code>; секреты не подставляются в сообщения.\n\n"
         "Данные Telegram (не БД): <code>{user.id}</code>, <code>{user.name}</code>, "
@@ -9418,7 +9419,7 @@ async def cmd_plugin_ai(message: Message, command: CommandObject):
         try:
             source = (await ask_ai(
                 "Создай только безопасные DSL/BobScript-правила BobMod: '.команда => ответ', 'contains/equals/startswith/regex: условие => ответ', "
-                "'ui:help => текст', аргументы {args}/{arg1}, фильтры и {calc: выражение}. Многострочные ответы допустимы. Никакого Python.\n"
+                "'ui:help => текст', 'ui:main =>' с title:, description: и button: Название | menu:help; аргументы {args}/{arg1}, фильтры и {calc: выражение}. Многострочные ответы допустимы. Никакого Python.\n"
                 f"Название: {name}\nЗадача: {description}",
                 system_prompt="Ты генерируешь только безопасные декларативные правила BobMod."
             )).strip()
