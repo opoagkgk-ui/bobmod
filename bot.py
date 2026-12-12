@@ -1371,7 +1371,8 @@ async def cmd_start(message: Message, command: Command):
     # ============================================================'' '
 
 
-    await message.answer(main_menu_text(), reply_markup=main_menu())
+    menu_text, menu_markup = await resolve_main_menu(user.id)
+    await message.answer(menu_text, reply_markup=menu_markup)
 
 
 # ---------- РУЛЕТКА (Строгая логика) ----------
@@ -1567,7 +1568,7 @@ async def cmd_help(message: Message):
         "• <tg-emoji emoji-id='5445223416917422632'>🤖</tg-emoji> Настройка ИИ под себя\n"
         "• 🎙 Расшифровка голосовых (<code>.stt</code>)\n\n"
         "<i>Как подключить: Профиль → Изменить → Автоматизация чатов</i>",
-        reply_markup=main_menu()
+        reply_markup=(await resolve_main_menu(message.from_user.id))[1]
     )
 
 
@@ -2054,10 +2055,11 @@ async def cb_ai_menu(call: CallbackQuery):
 async def cb_main(call: CallbackQuery):
     if not await require_sub(call):
         return
+    menu_text, menu_markup = await resolve_main_menu(call.from_user.id)
     try:
-        await call.message.edit_text(main_menu_text(), reply_markup=main_menu())
+        await call.message.edit_text(menu_text, reply_markup=menu_markup)
     except TelegramBadRequest:
-        await call.message.answer(main_menu_text(), reply_markup=main_menu())
+        await call.message.answer(menu_text, reply_markup=menu_markup)
     await call.answer()
 
 
@@ -8496,7 +8498,11 @@ PLUGIN_RULES_MAX = 50
 PLUGIN_NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9 _-]{2,40}$")
 PLUGIN_RULE_RE = re.compile(r"^\.([a-zA-Z0-9_]{1,32})\s*=>\s*(.*)$")
 PLUGIN_MATCH_RE = re.compile(r"^(contains|equals|startswith|regex):\s*(.{1,120}?)\s*=>\s*(.*)$", re.I)
-PLUGIN_UI_RE = re.compile(r"^ui:(help|ping)\s*=>\s*(.*)$", re.I)
+PLUGIN_UI_RE = re.compile(r"^ui:(main|help|ping)\s*=>\s*(.*)$", re.I)
+PLUGIN_UI_CALLBACKS = {
+    "menu:premium", "menu:settings", "menu:ref", "menu:ai", "ag:menu",
+    "menu:clicker", "menu:media", "menu:help", "menu:support", "spin:start"
+}
 PLUGIN_RESERVED_COMMANDS = {
     "help", "whois", "mute", "unmute", "muted", "id", "ping", "note", "game", "nomute",
     "strike", "save", "music", "pub", "fake", "fx", "circle", "anim", "ai", "qr", "stt",
@@ -8507,6 +8513,37 @@ PLUGIN_PREMIUM_COMMANDS = {"stt": "расшифровка голосовых с�
 plugin_input_state = {}
 plugin_secret_input_state = {}
 _plugin_ai_locks = {}
+
+
+def _parse_plugin_main_ui(response):
+    config = {"title": "", "description": "", "buttons": []}
+    for raw in response.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.lower().startswith("title:"):
+            config["title"] = line.split(":", 1)[1].strip()[:100]
+        elif line.lower().startswith("description:"):
+            config["description"] = line.split(":", 1)[1].strip()[:500]
+        elif line.lower().startswith("button:"):
+            parts = [part.strip() for part in line.split(":", 1)[1].split("|")]
+            if len(parts) != 2:
+                raise ValueError("Кнопка меню: button: Название | menu:help")
+            label, callback_data = parts
+            if not label or len(label) > 32:
+                raise ValueError("Название кнопки должно быть от 1 до 32 символов.")
+            if callback_data not in PLUGIN_UI_CALLBACKS:
+                raise ValueError(f"Недоступное действие кнопки: {callback_data}")
+            config["buttons"].append((label, callback_data))
+            if len(config["buttons"]) > 10:
+                raise ValueError("В меню можно добавить не более 10 кнопок.")
+        else:
+            raise ValueError("В ui:main доступны только title:, description: и button:.")
+    if not config["title"]:
+        raise ValueError("В ui:main обязательно укажи title: Заголовок меню.")
+    if not config["buttons"]:
+        raise ValueError("В ui:main добавь хотя бы одну кнопку button: Название | menu:help.")
+    return config
 
 
 def _plugin_header(line):
@@ -8578,6 +8615,8 @@ def parse_plugin_source(source):
             raise ValueError(f"Пустой ответ в правиле {trigger}.")
         if len(response) > 2000:
             raise ValueError("Ответ одного правила не может быть длиннее 2000 символов.")
+        if kind == "ui" and trigger == "main":
+            _parse_plugin_main_ui(response)
         if kind in ("contains", "equals", "startswith") and len(trigger) > 120:
             raise ValueError("Условие слишком длинное.")
         rules.append({"kind": kind, "trigger": trigger.casefold() if kind != "regex" else trigger,
@@ -8597,7 +8636,7 @@ async def review_plugin_source(name, source):
     parse_plugin_source(source)
     prompt = (
         "Проведи security review плагина BobMod. Допустимый формат только DSL: "
-        "'.команда => ответ', 'contains/equals/startswith/regex: условие => ответ', 'ui:help => текст'. "
+        "'.команда => ответ', 'contains/equals/startswith/regex: условие => ответ', 'ui:help => текст', 'ui:main =>' с title:, description:, button: Название | menu:help. "
         "Python не исполняется. Отклоняй обфускацию, кражу данных, обход защиты и "
         "попытки воспроизвести Premium-команды. Premium: .stt — расшифровка голосовых. "
         "Не запрещай обычные Telegram-поля или личные внешние API-ключи только из-за сходства с ИИ. "
@@ -8834,6 +8873,33 @@ async def render_plugin_ui_response(owner_uid, screen, message, bot):
         except Exception:
             log.exception("UI plugin parse failed: %s", plugin_id)
     return None
+
+
+async def resolve_main_menu(owner_uid):
+    rows = await db_fetchall(
+        "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at LIMIT 50",
+        (owner_uid,)
+    )
+    for plugin_id, source in rows:
+        try:
+            for rule in parse_plugin_source(source):
+                if rule["kind"] != "ui" or rule["trigger"] != "main":
+                    continue
+                config = _parse_plugin_main_ui(rule["response"])
+                buttons = config["buttons"]
+                keyboard_rows = []
+                for index in range(0, len(buttons), 2):
+                    keyboard_rows.append([
+                        InlineKeyboardButton(text=label, callback_data=callback_data)
+                        for label, callback_data in buttons[index:index + 2]
+                    ])
+                menu_text = f"<b>{esc(config['title'])}</b>"
+                if config["description"]:
+                    menu_text += "\\n\\n" + esc(config["description"])
+                return menu_text, InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
+        except Exception:
+            log.exception("Custom main menu failed for plugin %s", plugin_id)
+    return main_menu_text(), main_menu()
 
 
 async def run_owner_plugins(message, owner_uid, bot):
