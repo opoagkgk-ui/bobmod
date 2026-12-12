@@ -8623,14 +8623,14 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid):
         try:
             if message.chat.type not in ("group", "supergroup"):
                 raise RuntimeError()
-            values["telegram.member_count"] = str(await bot.get_chat_member_count(message.chat.id))
+            values["telegram.member_count"] = str(await asyncio.wait_for(bot.get_chat_member_count(message.chat.id), timeout=5))
         except Exception:
             values["telegram.member_count"] = "недоступно через Telegram API"
     if "{telegram.admins}" in template:
         try:
             if message.chat.type not in ("group", "supergroup"):
                 raise RuntimeError()
-            admins = await bot.get_chat_administrators(message.chat.id)
+            admins = await asyncio.wait_for(bot.get_chat_administrators(message.chat.id), timeout=5)
             values["telegram.admins"] = ", ".join(
                 f"{item.user.full_name} ({item.user.id})" for item in admins[:25]
             ) or "список пуст"
