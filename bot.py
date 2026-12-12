@@ -7598,11 +7598,15 @@ async def business_commands(message: Message, bot: Bot):
             custom_ui = await render_plugin_ui_response(owner_uid, "ping", message, bot)
             await edit(custom_ui or "🏓 <b>Бот работает</b>")
         elif cmd == ".id":
-            await edit(
-                f"🆔 ID чата: <code>{chat_id}</code>\n"
-                f"👤 Ваш ID: <code>{message.from_user.id}</code>\n"
-                f"<tg-emoji emoji-id='5445354937405958522'>🔗</tg-emoji> Соединение: <code>{esc(bc)}</code>"
-            )
+            custom_ui = await render_plugin_ui_response(owner_uid, "id", message, bot)
+            if custom_ui:
+                await edit(custom_ui)
+            else:
+                await edit(
+                    f"🆔 ID чата: <code>{chat_id}</code>\n"
+                    f"👤 Ваш ID: <code>{message.from_user.id}</code>\n"
+                    f"<tg-emoji emoji-id='5445354937405958522'>🔗</tg-emoji> Соединение: <code>{esc(bc)}</code>"
+                )
         elif cmd == ".whois":
             row = await db_fetchone(
                 "SELECT user_id, user_name FROM messages "
@@ -8498,7 +8502,7 @@ PLUGIN_RULES_MAX = 50
 PLUGIN_NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9 _-]{2,40}$")
 PLUGIN_RULE_RE = re.compile(r"^\.([a-zA-Z0-9_]{1,32})\s*=>\s*(.*)$")
 PLUGIN_MATCH_RE = re.compile(r"^(contains|equals|startswith|regex):\s*(.{1,120}?)\s*=>\s*(.*)$", re.I)
-PLUGIN_UI_RE = re.compile(r"^ui:(main|help|ping)\s*=>\s*(.*)$", re.I)
+PLUGIN_UI_RE = re.compile(r"^ui:(main|help|ping|id)\s*=>\s*(.*)$", re.I)
 PLUGIN_UI_CALLBACKS = {
     "menu:premium", "menu:settings", "menu:ref", "menu:ai", "ag:menu",
     "menu:clicker", "menu:media", "menu:help", "menu:support", "spin:start"
@@ -8989,7 +8993,7 @@ def plugin_help_text():
         "<code>equals: привет => Привет!</code> · <code>startswith: привет => Привет!</code> · <code>regex: ^цена\\s+\\d+ => {args}</code>\n"
         "Многострочный ответ: <code>.hello =></code> и строки с отступом; можно также использовать <code>\\n</code>.\n"
         "Аргументы: <code>{args}</code>, <code>{arg1}</code> … <code>{arg10}</code>. Фильтры: <code>.hello => {args | bold}</code> или <code>.hello текст | mono</code>.\n"
-        "BobScript: <code>{calc: 2 + 3 * 4}</code> — арифметика; <code>{if: arg1 == \"да\" ? \"Да!\" : \"Нет\"}</code> — условие. UI: <code>ui:help => своё меню помощи</code>, <code>ui:ping => свой ответ</code>.\n"
+        "BobScript: <code>{calc: 2 + 3 * 4}</code> — арифметика; <code>{if: arg1 == \"да\" ? \"Да!\" : \"Нет\"}</code> — условие. UI: <code>ui:help => своё меню помощи</code>, <code>ui:ping => свой ответ</code>, <code>ui:id => свой шаблон с {chat.id}</code>.\n"
         "Своё меню: <code>ui:main =></code>, затем <code>title: LoveMod</code>, <code>description: Привет!</code> и кнопки <code>button: ❤️ Любовь | menu:premium</code>. Доступны menu:premium/settings/ref/ai/clicker/media/help/support, ag:menu и spin:start. Кнопки идут по две в строке.\n"
         "Лимиты: 50 правил на плагин, 16 КБ исходника, ответ правила до 2000 символов.\n"
         "Переменная в ответе: <code>.hello => Привет, ${GREETING}</code>; секреты не подставляются в сообщения.\n\n"
