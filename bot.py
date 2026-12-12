@@ -8717,16 +8717,28 @@ def plugin_help_text():
 
 
 @router.message(Command("plugins"), F.chat.type == "private")
-async def cmd_plugins(message: Message):
+async def cmd_plugins(message: Message, command: CommandObject):
+    try:
+        page = max(1, int((command.args or "1").strip()))
+    except ValueError:
+        page = 1
+    page_size = 10
+    total_public = int(await db_fetchval(
+        "SELECT COUNT(*) FROM bob_plugins WHERE visibility='public' AND approved=1 AND enabled=1", (), 0
+    ) or 0)
+    total_pages = max(1, (total_public + page_size - 1) // page_size)
+    page = min(page, total_pages)
     public_rows = await db_fetchall(
         "SELECT id,name,description,author_id,version FROM bob_plugins "
-        "WHERE visibility='public' AND approved=1 AND enabled=1 ORDER BY updated_at DESC LIMIT 5"
+        "WHERE visibility='public' AND approved=1 AND enabled=1 "
+        "ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+        (page_size, (page - 1) * page_size)
     )
     own_rows = await db_fetchall(
         "SELECT id,name,visibility,enabled,version FROM bob_plugins WHERE owner_id=? ORDER BY updated_at DESC LIMIT 20",
         (message.from_user.id,)
     )
-    lines = ["🌐 <b>Публичный каталог</b>"]
+    lines = [f"🌐 <b>Публичный каталог</b> · страница {page}/{total_pages} · всего {total_public}"]
     if public_rows:
         lines.extend(
             f"• <b>{esc(name)}</b> · v{version} · ID <code>{pid}</code>\n"
@@ -8746,6 +8758,8 @@ async def cmd_plugins(message: Message):
         )
     else:
         lines.append("У тебя пока нет плагинов.")
+    if total_pages > 1:
+        lines.append(f"\nСтраницы каталога: <code>/plugins 1</code> … <code>/plugins {total_pages}</code>")
     lines.append("\n" + plugin_help_text())
     await message.answer("\n".join(lines))
 
