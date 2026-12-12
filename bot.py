@@ -8794,7 +8794,7 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid, a
             try:
                 condition, choices = key[3:].split("?", 1)
                 yes_text, no_text = choices.split(":", 1)
-                selected = yes_text.strip().strip('"\\'') if _plugin_safe_calc(condition, calc_vars) == "True" else no_text.strip().strip('"\\'')
+                selected = (yes_text.strip().strip('"').strip("'") if _plugin_safe_calc(condition, calc_vars) == "True" else no_text.strip().strip('"').strip("'"))
                 rendered = esc(selected)
             except Exception:
                 rendered = "—"
@@ -8843,11 +8843,14 @@ async def run_owner_plugins(message, owner_uid, bot):
     command_token = command_parts[0].casefold() if command_parts else ""
     raw_args = command_parts[1] if len(command_parts) > 1 else ""
     filters = []
-    if "|" in raw_args:
-        raw_args, filter_text = raw_args.rsplit("|", 1)
-        filters = [x.strip().lower() for x in filter_text.split("|") if x.strip()]
-        if any(x not in {"ascii", "mono", "italic", "bold", "smallcaps"} for x in filters):
-            filters = []
+    allowed_filters = {"ascii", "mono", "italic", "bold", "smallcaps"}
+    while "|" in raw_args:
+        before, candidate = raw_args.rsplit("|", 1)
+        filter_name = candidate.strip().lower()
+        if filter_name not in allowed_filters:
+            break
+        filters.insert(0, filter_name)
+        raw_args = before
     incoming = raw_incoming.casefold()
     for plugin_id, source in rows:
         try:
