@@ -2162,6 +2162,10 @@ async def cmd_cancel(message: Message):
         ai_games.pop(user.id, None)
         await message.answer("❌ Игра остановлена")
         return
+    if user.id in plugin_input_state:
+        plugin_input_state.pop(user.id, None)
+        await message.answer("❌ Создание/редактирование плагина отменено.")
+        return
     if user.id in pending_ai_input:
         pending_ai_input.pop(user.id, None)
         await message.answer("❌ Отменено")
@@ -3157,6 +3161,29 @@ async def receive_setting_value(message: Message):
         return
 
     plugin_state = plugin_input_state.get(user.id)
+    if plugin_state and message.document:
+        document = message.document
+        if not document.file_name or not document.file_name.lower().endswith(".py"):
+            await message.answer("Можно загрузить только .py-файл.")
+            return
+        if (document.file_size or 0) > PLUGIN_SOURCE_MAX:
+            await message.answer("Файл больше 8 КБ.")
+            return
+        try:
+            buffer = BytesIO()
+            await bot_ref.download(document.file_id, destination=buffer)
+            source = buffer.getvalue().decode("utf-8-sig")
+            plugin_id = await save_plugin(
+                user.id, plugin_state["name"], source,
+                plugin_id=plugin_state.get("plugin_id")
+            )
+            plugin_input_state.pop(user.id, None)
+            await message.answer(f"✅ Файл проверен и сохранён. ID: <code>{plugin_id}</code>")
+        except UnicodeDecodeError:
+            await message.answer("Файл должен быть в UTF-8.")
+        except Exception as error:
+            await message.answer("Файл не прошёл проверку: " + esc(str(error)[:300]))
+        return
     if plugin_state:
         if (message.text or "").strip().lower() in ("/cancel", "отмена"):
             plugin_input_state.pop(user.id, None)
@@ -8462,8 +8489,14 @@ def _plugin_telegram_values(message):
     }
 
 
-async def render_plugin_response(template, message, bot):
+async def render_plugin_response(template, message, bot, plugin_id, owner_uid):
     values = _plugin_telegram_values(message)
+    variables = await db_fetchall(
+        "SELECT name,value FROM bob_plugin_variables WHERE plugin_id=? AND owner_id=? AND is_secret=0",
+        (plugin_id, owner_uid)
+    )
+    for variable_name, variable_value in variables:
+        template = template.replace("${" + str(variable_name) + "}", str(variable_value)[:1000])
     if "{telegram.member_count}" in template:
         try:
             if message.chat.type not in ("group", "supergroup"):
@@ -8512,7 +8545,7 @@ async def run_owner_plugins(message, owner_uid, bot):
                 matched = (not is_owner) and rule["trigger"] in incoming
             if not matched:
                 continue
-            response = await render_plugin_response(rule["response"], message, bot)
+            response = await render_plugin_response(rule["response"], message, bot, plugin_id, owner_uid)
             try:
                 if rule["kind"] == "command":
                     await bot.edit_message_text(
@@ -8564,7 +8597,7 @@ def plugin_help_text():
 async def cmd_plugins(message: Message):
     public_rows = await db_fetchall(
         "SELECT id,name,description,author_id,version FROM bob_plugins "
-        "WHERE visibility='public' AND approved=1 AND enabled=1 ORDER BY updated_at DESC LIMIT 20"
+        "WHERE visibility='public' AND approved=1 AND enabled=1 ORDER BY updated_at DESC LIMIT 5"
     )
     own_rows = await db_fetchall(
         "SELECT id,name,visibility,enabled,version FROM bob_plugins WHERE owner_id=? ORDER BY updated_at DESC LIMIT 20",
@@ -8574,7 +8607,7 @@ async def cmd_plugins(message: Message):
     if public_rows:
         lines.extend(
             f"• <b>{esc(name)}</b> · v{version} · ID <code>{pid}</code>\n"
-            f"  {esc(description or 'Без описания')}\n"
+            f"  {esc((description or 'Без описания')[:120])}\n"
             f"  Автор ID: <code>{author_id}</code>\n"
             f"  Код: <code>/plugin_view {pid}</code> · Установка: <code>/plugin_install {pid}</code>"
             for pid,name,description,author_id,version in public_rows
@@ -8656,9 +8689,9 @@ async def cmd_plugin_view(message: Message, command: CommandObject):
     if plugin_owner != message.from_user.id and visibility != "public":
         await message.answer("Приватный исходник виден только владельцу.")
         return
-    await message.answer(
-        f"🧩 <b>{esc(name)}</b> · v{version}\n{esc(description or '')}\n<pre>{esc(source[:3500])}</pre>"
-    )
+    await message.answer(f"🧩 <b>{esc(name)}</b> · v{version}\n{esc(description or '')}")
+    for offset in range(0, len(source), 600):
+        await message.answer(f"<pre>{esc(source[offset:offset + 600])}</pre>")
 
 
 @router.message(Command("plugin_install"))
