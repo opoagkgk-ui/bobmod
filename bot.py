@@ -151,6 +151,7 @@ roulette_games = {}
 ttt_games = {}
 pending_inputs = {}
 pending_admin = {}
+comp_running = set()
 pending_ai_input = {}
 sub_cache = {}
 connection_cache = {}
@@ -881,65 +882,221 @@ async def grant_premium(user_id, hours=0, days=0, minutes=0, ensure=True):
     return new_until
 
 
+def comp_days_keyboard():
+    rows = [
+        [InlineKeyboardButton(text="1 день", callback_data="comp:days:1"),
+         InlineKeyboardButton(text="2 дня", callback_data="comp:days:2"),
+         InlineKeyboardButton(text="3 дня", callback_data="comp:days:3")],
+        [InlineKeyboardButton(text="7 дней", callback_data="comp:days:7"),
+         InlineKeyboardButton(text="14 дней", callback_data="comp:days:14"),
+         InlineKeyboardButton(text="30 дней", callback_data="comp:days:30")],
+        [InlineKeyboardButton(text="✖️ Отмена", callback_data="comp:cancel")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def comp_confirm_keyboard(days):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"✅ Выдать всем {days} дн.", callback_data=f"comp:confirm:{days}")],
+        [InlineKeyboardButton(text="⬅️ Выбрать другой срок", callback_data="comp:back"),
+         InlineKeyboardButton(text="✖️ Отмена", callback_data="comp:cancel")],
+    ])
+
+
+def comp_progress_text(days, total, processed, granted, notified, notify_failed, failed, current="", history=None):
+    lines = [
+        "🎁 <b>Выдача компенсационного Premium</b>",
+        f"Срок: <b>{days} дн.</b>",
+        f"Обработано: <b>{processed}/{total}</b>",
+        f"💎 Выдано: <b>{granted}</b>",
+        f"📨 Уведомления: <b>{notified}</b>",
+        f"📭 Не доставлено уведомлений: <b>{notify_failed}</b>",
+        f"⚠️ Ошибок выдачи: <b>{failed}</b>",
+    ]
+    if current:
+        lines.extend(["", f"Сейчас: {current}"])
+    if history:
+        lines.extend(["", "<b>Последние операции:</b>", *history[-8:]])
+    return "\n".join(lines)
+
+
 @router.message(Command("comp"))
 async def cmd_comp(message: Message):
-    """Выдать всем зарегистрированным пользователям 2 дня Premium в качестве компенсации."""
+    """Открыть владельцу меню выбора срока массовой Premium-компенсации."""
     if not message.from_user or message.from_user.id != owner_id:
         await message.answer("⛔ Эта команда доступна только владельцу бота.")
         return
-
-    rows = await db_fetchall("SELECT user_id FROM users ORDER BY joined_at")
-    if not rows:
+    if owner_id in comp_running:
+        await message.answer("⏳ Выдача компенсации уже выполняется. Дождись итогового отчёта.")
+        return
+    rows = await db_fetchall("SELECT COUNT(*) FROM users")
+    total = int(rows[0][0]) if rows and rows[0] and rows[0][0] else 0
+    if total <= 0:
         await message.answer("Пока нет зарегистрированных пользователей.")
         return
-
     await message.answer(
-        f"🎁 Начинаю выдачу компенсации: 2 дня Premium для {len(rows)} пользователей."
+        f"🎁 <b>Компенсация Premium</b>\n"
+        f"Получателей в базе: <b>{total}</b>\n\n"
+        "Выбери, на сколько дней продлить Premium каждому пользователю. "
+        "Действующие подписки будут продлены от текущей даты окончания.",
+        reply_markup=comp_days_keyboard()
     )
 
-    granted = 0
-    notified = 0
-    failed = 0
-    for row in rows:
-        uid = int(row[0])
+
+@router.callback_query(F.data.startswith("comp:"))
+async def cb_comp(call: CallbackQuery):
+    if not call.from_user or call.from_user.id != owner_id:
+        await call.answer("⛔ Только владелец может управлять компенсацией.", show_alert=True)
+        return
+
+    parts = (call.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "cancel":
+        await call.message.edit_text("❎ Выдача компенсации отменена.")
+        await call.answer("Отменено")
+        return
+
+    if action == "back":
+        if owner_id in comp_running:
+            await call.answer("Выдача уже запущена.", show_alert=True)
+            return
+        await call.message.edit_text("Выбери срок компенсации:", reply_markup=comp_days_keyboard())
+        await call.answer()
+        return
+
+    if action == "days" and len(parts) == 3:
         try:
-            await grant_premium(uid, days=2, ensure=False)
-            granted += 1
+            days = int(parts[2])
+        except ValueError:
+            await call.answer("Некорректный срок.", show_alert=True)
+            return
+        if days not in (1, 2, 3, 7, 14, 30):
+            await call.answer("Такой срок недоступен.", show_alert=True)
+            return
+        count = await db_fetchval("SELECT COUNT(*) FROM users", default=0)
+        await call.message.edit_text(
+            "⚠️ <b>Подтверждение массовой выдачи</b>\n\n"
+            f"Всем <b>{int(count or 0)}</b> зарегистрированным пользователям будет добавлено "
+            f"<b>{days} дн. Premium</b>.\n"
+            "У кого Premium уже есть, срок продлится от даты окончания.\n\n"
+            "Продолжить?",
+            reply_markup=comp_confirm_keyboard(days)
+        )
+        await call.answer()
+        return
+
+    if action != "confirm" or len(parts) != 3:
+        await call.answer()
+        return
+    try:
+        days = int(parts[2])
+    except ValueError:
+        await call.answer("Некорректный срок.", show_alert=True)
+        return
+    if days not in (1, 2, 3, 7, 14, 30):
+        await call.answer("Такой срок недоступен.", show_alert=True)
+        return
+    if owner_id in comp_running:
+        await call.answer("Выдача уже запущена.", show_alert=True)
+        return
+
+    comp_running.add(owner_id)
+    await call.answer("Запускаю выдачу…")
+    try:
+        users = await db_fetchall("SELECT user_id, first_name, username FROM users ORDER BY joined_at")
+        total = len(users)
+        if not total:
+            await call.message.edit_text("Пользователей для компенсации не найдено.")
+            return
+
+        granted = notified = notify_failed = failed = processed = 0
+        history = []
+        current = "Подготовка списка пользователей…"
+        await call.message.edit_text(
+            comp_progress_text(days, total, processed, granted, notified, notify_failed, failed, current),
+            reply_markup=None
+        )
+        last_edit = time.monotonic()
+
+        for row in users:
+            uid = int(row[0])
+            first_name = str(row[1] or "").strip()
+            username = str(row[2] or "").strip()
+            display = f"@{username}" if username else (first_name or str(uid))
+            safe_display = htmlmod.escape(display)
             try:
-                await bot_ref.send_message(
-                    uid,
-                    "🎁 <b>Вы получили 2 дня Premium в качестве компенсации!</b>\n"
-                    "Спасибо, что пользуетесь BobMod 💎"
-                )
-                notified += 1
-            except TelegramRetryAfter as error:
-                await asyncio.sleep(float(error.retry_after) + 0.2)
+                new_until = await grant_premium(uid, days=days, ensure=False)
+                saved_until = await get_premium_until(uid)
+                if saved_until is None or abs((saved_until - new_until).total_seconds()) > 1:
+                    raise RuntimeError("Не удалось подтвердить сохранение Premium в базе")
+                granted += 1
+                status = f"✅ <code>{uid}</code> {safe_display} — выдано до {htmlmod.escape(new_until.strftime('%d.%m.%Y %H:%M UTC'))}"
                 try:
-                    await bot_ref.send_message(
-                        uid,
-                        "🎁 <b>Вы получили 2 дня Premium в качестве компенсации!</b>\n"
-                        "Спасибо, что пользуетесь BobMod 💎"
+                    notice = (
+                        f"🎁 <b>Вам начислено {days} дн. Premium в BobMod!</b>\n"
+                        "Спасибо, что пользуетесь ботом 💎"
                     )
+                    try:
+                        await bot_ref.send_message(uid, notice)
+                    except TelegramRetryAfter as error:
+                        await asyncio.sleep(float(error.retry_after) + 0.3)
+                        await bot_ref.send_message(uid, notice)
                     notified += 1
                 except Exception as send_error:
-                    log.info("Compensation notice failed for %s: %s", uid, send_error)
-            except Exception as send_error:
-                log.info("Compensation notice failed for %s: %s", uid, send_error)
-            await asyncio.sleep(0.05)
-        except Exception:
-            failed += 1
-            log.exception("Compensation premium grant failed for user_id=%s", uid)
+                    notify_failed += 1
+                    log.warning("Compensation notice failed for user_id=%s: %s", uid, send_error)
+                    status += " · ⚠️ уведомление не доставлено"
+                log.info("COMP user_id=%s days=%s granted_until=%s notification=%s",
+                         uid, days, new_until.isoformat(), "sent" if status.find("не доставлено") < 0 else "failed")
+            except Exception as grant_error:
+                failed += 1
+                status = f"❌ <code>{uid}</code> {safe_display} — ошибка выдачи"
+                log.exception("Compensation premium grant failed for user_id=%s: %s", uid, grant_error)
 
-    await log_admin(
-        "compensation_premium",
-        details=f"days=2; granted={granted}; notified={notified}; failed={failed}"
-    )
-    await message.answer(
-        "✅ <b>Компенсация завершена.</b>\n"
-        f"💎 Premium выдано: <b>{granted}</b>\n"
-        f"📨 Уведомления доставлены: <b>{notified}</b>\n"
-        f"⚠️ Ошибок выдачи: <b>{failed}</b>"
-    )
+            processed += 1
+            history.append(status)
+            current = f"{safe_display} (<code>{uid}</code>)"
+            # Не редактируем сообщение чаще раза в секунду: Telegram ограничивает частоту запросов.
+            now = time.monotonic()
+            if processed == total or now - last_edit >= 1.1:
+                try:
+                    await call.message.edit_text(
+                        comp_progress_text(days, total, processed, granted, notified,
+                                           notify_failed, failed, current, history)
+                    )
+                    last_edit = time.monotonic()
+                except TelegramRetryAfter as error:
+                    await asyncio.sleep(float(error.retry_after) + 0.2)
+                    try:
+                        await call.message.edit_text(
+                            comp_progress_text(days, total, processed, granted, notified,
+                                               notify_failed, failed, current, history)
+                        )
+                        last_edit = time.monotonic()
+                    except Exception as edit_error:
+                        log.warning("Compensation progress edit failed: %s", edit_error)
+                except Exception as edit_error:
+                    log.warning("Compensation progress edit failed: %s", edit_error)
+            await asyncio.sleep(0.05)
+
+        await log_admin(
+            "compensation_premium",
+            details=f"days={days}; total={total}; granted={granted}; notified={notified}; "
+                    f"notify_failed={notify_failed}; failed={failed}"
+        )
+        await call.message.edit_text(
+            "🏁 <b>Выдача компенсации завершена</b>\n"
+            f"⏳ Срок: <b>{days} дн.</b>\n"
+            f"👥 Обработано: <b>{processed}/{total}</b>\n"
+            f"💎 Premium выдано: <b>{granted}</b>\n"
+            f"📨 Уведомления доставлены: <b>{notified}</b>\n"
+            f"📭 Не доставлено уведомлений: <b>{notify_failed}</b>\n"
+            f"❌ Ошибок выдачи: <b>{failed}</b>\n\n"
+            "<b>Последние операции:</b>\n" + "\n".join(history[-8:])
+        )
+    finally:
+        comp_running.discard(owner_id)
 
 
 async def revoke_premium(user_id):
