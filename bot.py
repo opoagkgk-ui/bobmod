@@ -9131,9 +9131,25 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid, a
     marker_values = {}
     calc_vars = {f"arg{i+1}": (int(arg_values[i]) if i < len(arg_values) and arg_values[i].isdigit() else (arg_values[i] if i < len(arg_values) else "")) for i in range(10)}
     calc_vars["args"] = args_text
+    if isinstance(session, dict):
+        for session_key, session_value in session.items():
+            safe_name = "session_" + str(session_key)
+            try:
+                calc_vars[safe_name] = int(session_value)
+            except (TypeError, ValueError):
+                calc_vars[safe_name] = str(session_value)[:100]
     def replace_token(match):
         key, filter_spec = match.group(1), match.group(2)
-        if key.startswith("calc:"):
+        if key.startswith("random:"):
+            try:
+                low, high = re.fullmatch(r"random:\s*(-?\d{1,9})\.\.(-?\d{1,9})", key, re.I).groups()
+                low, high = int(low), int(high)
+                if low > high or high - low > 100000:
+                    raise ValueError("random range")
+                rendered = str(random.randint(low, high))
+            except Exception:
+                rendered = "—"
+        elif key.startswith("calc:"):
             try:
                 raw = _plugin_safe_calc(key[5:], calc_vars)
                 rendered = esc(raw)
@@ -9142,6 +9158,7 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid, a
         elif key.startswith("if:"):
             try:
                 condition, choices = key[3:].split("?", 1)
+                condition = re.sub(r"session\.([A-Za-z][A-Za-z0-9_]*)", r"session_\1", condition)
                 yes_text, no_text = choices.split(":", 1)
                 selected = (yes_text.strip().strip('"').strip("'") if _plugin_safe_calc(condition, calc_vars) == "True" else no_text.strip().strip('"').strip("'"))
                 rendered = esc(selected)
@@ -9157,7 +9174,7 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid, a
         marker = f"__BOBPLUGIN_{len(marker_values)}__"
         marker_values[marker] = rendered
         return marker
-    safe_template = re.sub(r"\{([a-zA-Z0-9_.]+|calc:[^{}]{1,120}|if:[^{}]{1,180})(?:\s*\|\s*([a-z, |]+))?\}", replace_token, safe_template)
+    safe_template = re.sub(r"\{([a-zA-Z0-9_.]+|calc:[^{}]{1,120}|if:[^{}]{1,180}|random:[^{}]{1,40})(?:\s*\|\s*([a-z, |]+))?\}", replace_token, safe_template)
     rendered = esc(safe_template)
     for marker, value in marker_values.items():
         rendered = rendered.replace(marker, value)
@@ -9410,6 +9427,8 @@ async def _plugin_create_action_rows(plugin_id, owner_uid, message, rows, only, 
         return None
     if only == "target" and not target_id:
         raise ValueError("only: target требует ответ на сообщение пользователя.")
+    if only == "turn" and not session_id:
+        raise ValueError("only: turn требует активную session.")
     keyboard = []
     for row in rows:
         keyboard_row = []
@@ -9522,8 +9541,10 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
                 next_turn = next((x for x in participants if x and x != current), participants[0])
             elif value.lower() in ("author", "creator"):
                 next_turn = session.get("creator_id") if session else actor_id
-            elif value.lower() == "target":
+            elif value.lower() in ("target", "user2"):
                 next_turn = target_id
+            elif value.lower() in ("user1", "creator"):
+                next_turn = session.get("creator_id") if session else actor_id
             else:
                 try:
                     next_turn = int(value.strip("{}"))
@@ -9597,6 +9618,9 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
     if allowed_uid and actor_id != allowed_uid:
         await call.answer("Это действие доступно другому участнику.", show_alert=True)
         return
+    if not allowed_uid and (target_id or author_id) and actor_id not in (target_id, author_id):
+        await call.answer("Это действие доступно только участникам.", show_alert=True)
+        return
     session = await _plugin_load_session(session_id, plugin_id, owner_uid) if session_id else None
     if session_id and not session:
         await call.answer("Сессия завершена или истекла.", show_alert=True)
@@ -9649,20 +9673,26 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
 
 @router.message(Command("plugin_consent"), F.chat.type == "private")
 async def bobscript_consent_command(message: Message, command: CommandObject):
-    arg = (command.args or "").strip().lower()
+    parts = (command.args or "").split()
+    arg = parts[0].lower() if parts else ""
+    try:
+        consent_owner = int(parts[1]) if len(parts) > 1 else owner_id
+    except ValueError:
+        await message.answer("ID владельца должен быть числом.")
+        return
     if arg not in ("on", "off"):
-        await message.answer("Использование: /plugin_consent on или /plugin_consent off")
+        await message.answer("Использование: /plugin_consent on [owner_id] или /plugin_consent off [owner_id]")
         return
     if arg == "on":
         await db_execute_strict(
             "INSERT INTO bob_plugin_consents(owner_id,user_id,accepted_at) VALUES(?,?,?) "
             "ON CONFLICT(owner_id,user_id) DO UPDATE SET accepted_at=excluded.accepted_at",
-            (owner_id, message.from_user.id, _plugin_utc_iso())
+            (consent_owner, message.from_user.id, _plugin_utc_iso())
         )
-        await message.answer("✅ Согласие на личные сообщения от плагинов владельца бота включено.")
+        await message.answer(f"✅ Согласие для владельца {consent_owner} включено.")
     else:
         await db_execute_strict("DELETE FROM bob_plugin_consents WHERE owner_id=? AND user_id=?",
-                                (owner_id, message.from_user.id))
+                                (consent_owner, message.from_user.id))
         await message.answer("Согласие отозвано.")
 
 
