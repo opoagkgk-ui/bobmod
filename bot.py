@@ -9363,6 +9363,9 @@ def _plugin_split_program(source):
             if only not in ("target", "author", "turn", "participants", "any"):
                 raise ValueError("only: допускает target, author, turn, participants или any.")
         elif low == "buttons:clear":
+            rows.clear()
+            current.clear()
+            buttons.clear()
             directives.append(("buttons_clear", ""))
         elif re.match(r"^(session:create|session:ttl|session:lock|session:set|counter:|turn:|send:|edit:)", line, re.I):
             directives.append(("instruction", line))
@@ -9489,6 +9492,7 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
     target_id = getattr(target, "id", None) if target else (session.get("target_id") if session else None)
     ttl = 3600
     lock_requested = False
+    edited_text = None
     for kind, raw in directives:
         if kind != "instruction":
             continue
@@ -9592,9 +9596,7 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
                 raise ValueError("edit: разрешён только для сообщения, созданного этим действием.")
             edit_text = await render_plugin_response(match.group(1), message, bot, plugin_id, owner_uid,
                                                       session=state, target=target)
-            await bot.edit_message_text(chat_id=action_message.chat.id,
-                                        message_id=action_message.message_id,
-                                        text=edit_text[:3500], reply_markup=None)
+            edited_text = edit_text[:3500]
     if session_id:
         await db_execute_strict(
             "UPDATE bob_plugin_sessions SET state_json=?,updated_at=? WHERE id=? AND plugin_id=? AND owner_id=? AND status='active'",
@@ -9603,20 +9605,22 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
         fresh = await _plugin_load_session(session_id, plugin_id, owner_uid)
         if fresh:
             session = fresh
-    return session, session_id, lock_requested
+    return session, session_id, lock_requested, edited_text
 
 
 async def _plugin_prepare_output(response, message, bot, plugin_id, owner_uid, target=None,
                                  session=None, action_message=None,
                                  session_creator_id=None, session_target_id=None):
     visible, rows, only, directives = _plugin_split_program(response)
-    session, session_id, _ = await _plugin_execute_directives(
+    session, session_id, _, edited_text = await _plugin_execute_directives(
         directives, message, bot, plugin_id, owner_uid, session, target, action_message,
         session_creator_id, session_target_id
     )
     session_values = (session or {}).get("state", {})
     rendered = await render_plugin_response(visible, message, bot, plugin_id, owner_uid,
                                             session=session_values, target=target)
+    if edited_text is not None:
+        rendered = edited_text
     rendered_rows = []
     for row in rows:
         rendered_row = []
