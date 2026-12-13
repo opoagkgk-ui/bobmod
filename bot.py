@@ -8879,14 +8879,46 @@ async def render_plugin_response(template, message, bot, plugin_id, owner_uid, a
     return rendered[:3500]
 
 
-async def render_plugin_ui_response(owner_uid, screen, message, bot):
+# Короткий кеш BobScript: не читаем и не парсим до 50 плагинов на каждое сообщение.
+_PLUGIN_CACHE_TTL = 1.0
+_plugin_rows_cache = {}
+_plugin_rules_cache = {}
+
+
+async def _load_enabled_plugins(owner_uid):
+    now = asyncio.get_running_loop().time()
+    cached = _plugin_rows_cache.get(owner_uid)
+    if cached and now - cached[0] < _PLUGIN_CACHE_TTL:
+        return cached[1]
     rows = await db_fetchall(
         "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at LIMIT 50",
         (owner_uid,)
     )
+    rows = tuple(rows)
+    _plugin_rows_cache[owner_uid] = (now, rows)
+    return rows
+
+
+def _cached_plugin_rules(plugin_id, source):
+    cached = _plugin_rules_cache.get(plugin_id)
+    if cached and cached[0] == source:
+        if cached[2] is not None:
+            raise cached[2]
+        return cached[1]
+    try:
+        rules = parse_plugin_source(source)
+    except Exception as error:
+        _plugin_rules_cache[plugin_id] = (source, None, error)
+        raise
+    _plugin_rules_cache[plugin_id] = (source, rules, None)
+    return rules
+
+
+async def render_plugin_ui_response(owner_uid, screen, message, bot):
+    rows = await _load_enabled_plugins(owner_uid)
     for plugin_id, source in rows:
         try:
-            for rule in parse_plugin_source(source):
+            for rule in _cached_plugin_rules(plugin_id, source):
                 if rule["kind"] == "ui" and rule["trigger"] == screen:
                     return await render_plugin_response(rule["response"], message, bot, plugin_id, owner_uid)
         except Exception:
@@ -8895,13 +8927,10 @@ async def render_plugin_ui_response(owner_uid, screen, message, bot):
 
 
 async def resolve_main_menu(owner_uid):
-    rows = await db_fetchall(
-        "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at LIMIT 50",
-        (owner_uid,)
-    )
+    rows = await _load_enabled_plugins(owner_uid)
     for plugin_id, source in rows:
         try:
-            for rule in parse_plugin_source(source):
+            for rule in _cached_plugin_rules(plugin_id, source):
                 if rule["kind"] != "ui" or rule["trigger"] != "main":
                     continue
                 config = _parse_plugin_main_ui(rule["response"])
@@ -8923,10 +8952,7 @@ async def run_owner_plugins(message, owner_uid, bot):
     if not message.text or not message.from_user:
         return False
     is_owner = message.from_user.id == owner_uid
-    rows = await db_fetchall(
-        "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at LIMIT 50",
-        (owner_uid,)
-    )
+    rows = await _load_enabled_plugins(owner_uid)
     raw_incoming = message.text.strip()
     command_parts = raw_incoming.split(maxsplit=1)
     command_token = command_parts[0].casefold() if command_parts else ""
@@ -8943,7 +8969,7 @@ async def run_owner_plugins(message, owner_uid, bot):
     incoming = raw_incoming.casefold()
     for plugin_id, source in rows:
         try:
-            rules = parse_plugin_source(source)
+            rules = _cached_plugin_rules(plugin_id, source)
         except Exception:
             log.exception("Disabling invalid plugin %s", plugin_id)
             await db_execute("UPDATE bob_plugins SET enabled=0 WHERE id=? AND owner_id=?", (plugin_id, owner_uid))
