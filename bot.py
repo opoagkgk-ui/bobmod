@@ -447,6 +447,35 @@ async def init_db():
             user_id INTEGER NOT NULL, week_start TEXT NOT NULL, successful_count INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(user_id, week_start)
         )""",
+        """CREATE TABLE IF NOT EXISTS bob_plugin_sessions (
+            id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, owner_id INTEGER NOT NULL,
+            creator_id INTEGER NOT NULL, target_id INTEGER, chat_id INTEGER,
+            state_json TEXT NOT NULL DEFAULT '{}', current_turn INTEGER,
+            expires_at TEXT, status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_bob_plugin_sessions_owner ON bob_plugin_sessions(owner_id,plugin_id,status,expires_at)",
+        """CREATE TABLE IF NOT EXISTS bob_plugin_actions (
+            id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, owner_id INTEGER NOT NULL,
+            action TEXT NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+            allowed_user_id INTEGER, author_id INTEGER, target_id INTEGER,
+            session_id TEXT, expires_at TEXT, created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_bob_plugin_actions_message ON bob_plugin_actions(chat_id,message_id)",
+        """CREATE TABLE IF NOT EXISTS bob_plugin_consents (
+            owner_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            accepted_at TEXT NOT NULL, PRIMARY KEY(owner_id,user_id)
+        )""",
+        """CREATE TABLE IF NOT EXISTS bob_plugin_outbound_limits (
+            owner_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            window_start TEXT NOT NULL, sent_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(owner_id,user_id,window_start)
+        )""",
+        """CREATE TABLE IF NOT EXISTS bob_plugin_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, plugin_id TEXT NOT NULL,
+            owner_id INTEGER NOT NULL, actor_id INTEGER, target_id INTEGER,
+            action TEXT NOT NULL, details TEXT DEFAULT '', created_at TEXT NOT NULL
+        )""",
     ]
     for stmt in statements:
         try:
@@ -8739,6 +8768,10 @@ PLUGIN_NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9 _-]{2,40}$")
 PLUGIN_RULE_RE = re.compile(r"^\.([a-zA-Z0-9_]{1,32})\s*=>\s*(.*)$")
 PLUGIN_MATCH_RE = re.compile(r"^(contains|equals|startswith|regex):\s*(.{1,120}?)\s*=>\s*(.*)$", re.I)
 PLUGIN_UI_RE = re.compile(r"^ui:(main|help|ping|id)\s*=>\s*(.*)$", re.I)
+PLUGIN_EVENT_RE = re.compile(r"^on:([a-zA-Z0-9_-]{1,32})\s*=>\s*(.*)$", re.I)
+PLUGIN_ACTION_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+PLUGIN_SESSION_KEY_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,39}$")
+_plugin_session_locks = {}
 PLUGIN_UI_CALLBACKS = {
     "menu:premium", "menu:settings", "menu:ref", "menu:ai", "ag:menu",
     "menu:clicker", "menu:media", "menu:help", "menu:support", "spin:start"
@@ -8803,7 +8836,7 @@ def _parse_plugin_main_ui(response):
 
 def _plugin_header(line):
     return bool(PLUGIN_RULE_RE.fullmatch(line) or PLUGIN_MATCH_RE.fullmatch(line)
-                or PLUGIN_UI_RE.fullmatch(line))
+                or PLUGIN_UI_RE.fullmatch(line) or PLUGIN_EVENT_RE.fullmatch(line))
 
 
 def parse_plugin_source(source):
@@ -8836,14 +8869,18 @@ def parse_plugin_source(source):
             if match:
                 kind, trigger, response = "ui", match.group(1).lower(), match.group(2)
             else:
-                match = PLUGIN_MATCH_RE.fullmatch(line)
-                if not match:
-                    raise ValueError(
-                        f"Строка {i} не распознана. Примеры: <code>.hello => Привет, {{args}}!</code> "
-                        "или <code>startswith: привет => Здравствуйте!</code>."
-                    )
-                kind, trigger, response = match.group(1).lower(), match.group(2).strip(), match.group(3)
-                if kind == "regex":
+                match = PLUGIN_EVENT_RE.fullmatch(line)
+                if match:
+                    kind, trigger, response = "event", match.group(1).lower(), match.group(2)
+                else:
+                    match = PLUGIN_MATCH_RE.fullmatch(line)
+                    if not match:
+                        raise ValueError(
+                            f"Строка {i} не распознана. Примеры: <code>.hello => Привет, {{args}}!</code>, "
+                            "<code>on:accept => ...</code> или <code>startswith: привет => Здравствуйте!</code>."
+                        )
+                    kind, trigger, response = match.group(1).lower(), match.group(2).strip(), match.group(3)
+                    if kind == "regex":
                     if (len(trigger) > 100 or any(ch in trigger for ch in "()|{}") or len(re.findall(r"[*+?]", trigger)) > 2
                             or re.search(r"\\[1-9]|[*+?]{2}", trigger)):
                         raise ValueError("Regex слишком сложный или небезопасный.")
@@ -9049,8 +9086,20 @@ def _plugin_filter(value, filters):
     return rendered
 
 
-async def render_plugin_response(template, message, bot, plugin_id, owner_uid, args_text="", filters=None):
+async def render_plugin_response(template, message, bot, plugin_id, owner_uid, args_text="", filters=None,
+                                 session=None, target=None):
     values = _plugin_telegram_values(message)
+    target_user = target or getattr(getattr(message, "reply_to_message", None), "from_user", None)
+    values.update({
+        "target.id": str(target_user.id) if target_user else "",
+        "target.name": target_user.full_name if target_user else "",
+        "target.username": ("@" + target_user.username) if target_user and target_user.username else "",
+        "actor.id": str(getattr(getattr(message, "from_user", None), "id", "") or ""),
+    })
+    if isinstance(session, dict):
+        for session_key, session_value in session.items():
+            if PLUGIN_SESSION_KEY_RE.fullmatch(str(session_key)):
+                values["session." + str(session_key)] = str(session_value)[:500]
     args_text = (args_text or "")[:1000]
     arg_values = args_text.split()
     values["args"] = args_text
@@ -9202,10 +9251,24 @@ async def run_owner_plugins(message, owner_uid, bot):
                 matched = False
             if not matched:
                 continue
-            response = await render_plugin_response(rule["response"], message, bot, plugin_id, owner_uid,
-                                                    raw_args.strip(), filters)
             try:
-                if kind == "command":
+                target_user = getattr(getattr(message, "reply_to_message", None), "from_user", None)
+                response, action_rows, action_only, session_id = await _plugin_prepare_output(
+                    rule["response"], message, bot, plugin_id, owner_uid, target_user
+                )
+                if action_rows:
+                    sent = await bot.send_message(
+                        chat_id=message.chat.id, text=response or " ",
+                        business_connection_id=message.business_connection_id,
+                        reply_to_message_id=message.message_id
+                    )
+                    markup = await _plugin_create_action_rows(
+                        plugin_id, owner_uid, sent, action_rows, action_only,
+                        message.from_user.id, getattr(target_user, "id", None), session_id
+                    )
+                    if markup:
+                        await sent.edit_reply_markup(reply_markup=markup)
+                elif kind == "command":
                     await bot.edit_message_text(
                         chat_id=message.chat.id, message_id=message.message_id, text=response,
                         business_connection_id=message.business_connection_id
@@ -9228,6 +9291,380 @@ async def run_owner_plugins(message, owner_uid, bot):
     return False
 
 
+
+
+# ============================================================
+# UNIVERSAL BOBScript ACTION RUNTIME (kept in bot.py intentionally)
+# ============================================================
+
+PLUGIN_ACTION_TTL_SECONDS = 24 * 60 * 60
+PLUGIN_SESSION_TTL_MAX = 30 * 24 * 60 * 60
+PLUGIN_OUTBOUND_PER_HOUR = 10
+PLUGIN_ACTIONS_PER_RESPONSE = 24
+
+
+def _plugin_utc_iso():
+    return utcnow().isoformat()
+
+
+def _plugin_expired(value):
+    try:
+        return datetime.fromisoformat(str(value)) <= utcnow()
+    except Exception:
+        return True
+
+
+def _plugin_split_program(source):
+    """Separate visible text from the small, allow-listed BobScript instruction set."""
+    visible, buttons, directives = [], [], []
+    only = None
+    rows, current = [], []
+    for raw in str(source or "").replace("\r\n", "\n").splitlines():
+        line = raw.strip()
+        low = line.lower()
+        if low.startswith("button:"):
+            spec = line.split(":", 1)[1]
+            parts = [x.strip() for x in spec.split("|", 1)]
+            if len(parts) != 2 or not parts[0] or len(parts[0]) > 64:
+                raise ValueError("Кнопка: button: Название | action:имя")
+            action_match = re.fullmatch(r"action:([a-zA-Z0-9_-]{1,32})", parts[1], re.I)
+            if not action_match:
+                raise ValueError("Разрешены только кнопки с action:имя.")
+            current.append((parts[0], action_match.group(1).lower()))
+            if len(current) >= 3:
+                rows.append(current)
+                current = []
+            buttons.append((parts[0], action_match.group(1).lower()))
+        elif low == "row:":
+            if current:
+                rows.append(current)
+                current = []
+        elif low.startswith("only:"):
+            only = line.split(":", 1)[1].strip().lower()
+            if only not in ("target", "author", "turn", "participants", "any"):
+                raise ValueError("only: допускает target, author, turn, participants или any.")
+        elif low == "buttons:clear":
+            directives.append(("buttons_clear", ""))
+        elif re.match(r"^(session:create|session:ttl|session:lock|session:set|counter:|turn:|send:|edit:)", line, re.I):
+            directives.append(("instruction", line))
+        else:
+            visible.append(raw)
+    if current:
+        rows.append(current)
+    if len(buttons) > PLUGIN_ACTIONS_PER_RESPONSE:
+        raise ValueError("В одном сообщении допускается не более 24 кнопок.")
+    return "\n".join(visible).strip(), rows, only, directives
+
+
+def _plugin_session_id(template, message, target=None):
+    user = getattr(message, "from_user", None)
+    reply_user = target or getattr(getattr(message, "reply_to_message", None), "from_user", None)
+    values = {
+        "user.id": str(getattr(user, "id", "")),
+        "target.id": str(getattr(reply_user, "id", "")),
+        "chat.id": str(getattr(getattr(message, "chat", None), "id", "")),
+    }
+    result = str(template)
+    for key, value in values.items():
+        result = result.replace("{" + key + "}", value)
+    result = re.sub(r"[^a-zA-Z0-9_.-]", "_", result)[:100]
+    if not result:
+        raise ValueError("Пустой ID сессии.")
+    return result
+
+
+async def _plugin_load_session(session_id, plugin_id, owner_uid):
+    row = await db_fetchone_strict(
+        "SELECT id,state_json,current_turn,creator_id,target_id,chat_id,expires_at,status "
+        "FROM bob_plugin_sessions WHERE id=? AND plugin_id=? AND owner_id=?",
+        (session_id, plugin_id, owner_uid)
+    )
+    if not row:
+        return None
+    if row[6] != "active" or _plugin_expired(row[5]):
+        await db_execute_strict(
+            "UPDATE bob_plugin_sessions SET status='expired',updated_at=? WHERE id=? AND plugin_id=? AND owner_id=?",
+            (_plugin_utc_iso(), session_id, plugin_id, owner_uid)
+        )
+        return None
+    try:
+        state = json.loads(row[1] or "{}")
+        if not isinstance(state, dict):
+            state = {}
+    except Exception:
+        state = {}
+    return {"id": row[0], "state": state, "current_turn": row[2],
+            "creator_id": row[3], "target_id": row[4], "chat_id": row[5],
+            "expires_at": row[6]}
+
+
+async def _plugin_audit(plugin_id, owner_uid, actor_id, target_id, action, details=""):
+    await db_execute_strict(
+        "INSERT INTO bob_plugin_audit(plugin_id,owner_id,actor_id,target_id,action,details,created_at) VALUES(?,?,?,?,?,?,?)",
+        (plugin_id, owner_uid, actor_id, target_id, str(action)[:80], str(details)[:1000], _plugin_utc_iso())
+    )
+
+
+async def _plugin_create_action_rows(plugin_id, owner_uid, message, rows, only, author_id, target_id, session_id=None):
+    if not rows:
+        return None
+    keyboard = []
+    for row in rows:
+        keyboard_row = []
+        for label, action in row:
+            token = secrets.token_urlsafe(12).replace("-", "a").replace("_", "b")[:20]
+            allowed = target_id if only == "target" else author_id if only == "author" else None
+            await db_execute_strict(
+                """INSERT INTO bob_plugin_actions(id,plugin_id,owner_id,action,chat_id,message_id,
+                   allowed_user_id,author_id,target_id,session_id,expires_at,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (token, plugin_id, owner_uid, action, message.chat.id, message.message_id,
+                 allowed, author_id, target_id, session_id,
+                 (utcnow() + timedelta(seconds=PLUGIN_ACTION_TTL_SECONDS)).isoformat(), _plugin_utc_iso())
+            )
+            keyboard_row.append(InlineKeyboardButton(text=label, callback_data="bps:" + token))
+        keyboard.append(keyboard_row)
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+async def _plugin_outbound_send(bot, plugin_id, owner_uid, actor_id, target_id, text_value):
+    if not target_id or int(target_id) <= 0:
+        raise ValueError("send: user требует корректный target.id.")
+    consent = await db_fetchone_strict(
+        "SELECT 1 FROM bob_plugin_consents WHERE owner_id=? AND user_id=?",
+        (owner_uid, int(target_id))
+    )
+    if not consent:
+        raise ValueError("Получатель ещё не дал согласие на личные сообщения от плагинов этого владельца.")
+    hour = utcnow().replace(minute=0, second=0, microsecond=0).isoformat()
+    row = await db_fetchone_strict(
+        "SELECT sent_count FROM bob_plugin_outbound_limits WHERE owner_id=? AND user_id=? AND window_start=?",
+        (owner_uid, int(target_id), hour)
+    )
+    if int(row[0] if row else 0) >= PLUGIN_OUTBOUND_PER_HOUR:
+        raise ValueError("Превышен лимит исходящих сообщений: 10 в час одному получателю.")
+    await bot.send_message(int(target_id), str(text_value)[:3500])
+    await db_execute_strict(
+        """INSERT INTO bob_plugin_outbound_limits(owner_id,user_id,window_start,sent_count)
+           VALUES(?,?,?,1) ON CONFLICT(owner_id,user_id,window_start)
+           DO UPDATE SET sent_count=sent_count+1""",
+        (owner_uid, int(target_id), hour)
+    )
+    await _plugin_audit(plugin_id, owner_uid, actor_id, target_id, "send", str(text_value)[:500])
+
+
+async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_uid,
+                                     session, target, action_message=None):
+    session_id = session.get("id") if session else None
+    state = dict(session.get("state", {})) if session else {}
+    actor_id = getattr(getattr(message, "from_user", None), "id", None)
+    target_id = getattr(target, "id", None) if target else (session.get("target_id") if session else None)
+    ttl = 3600
+    lock_requested = False
+    for kind, raw in directives:
+        if kind != "instruction":
+            continue
+        if raw.lower().startswith("session:create"):
+            spec = raw.split(None, 1)[1] if len(raw.split(None, 1)) > 1 else ""
+            session_id = _plugin_session_id(spec, message, target)
+            now = utcnow()
+            expires = (now + timedelta(seconds=ttl)).isoformat()
+            await db_execute_strict(
+                """INSERT INTO bob_plugin_sessions(id,plugin_id,owner_id,creator_id,target_id,chat_id,
+                   state_json,current_turn,expires_at,status,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?, '{}', ?,?,'active',?,?)
+                   ON CONFLICT(id) DO UPDATE SET state_json='{}',current_turn=excluded.current_turn,
+                   expires_at=excluded.expires_at,status='active',updated_at=excluded.updated_at
+                   WHERE bob_plugin_sessions.plugin_id=excluded.plugin_id AND bob_plugin_sessions.owner_id=excluded.owner_id""",
+                (session_id, plugin_id, owner_uid, actor_id or owner_uid, target_id,
+                 getattr(getattr(message, "chat", None), "id", None), actor_id, expires, now.isoformat(), now.isoformat())
+            )
+            session = {"id": session_id, "state": {}, "current_turn": actor_id,
+                       "creator_id": actor_id or owner_uid, "target_id": target_id,
+                       "chat_id": getattr(getattr(message, "chat", None), "id", None)}
+            state = {}
+        elif raw.lower().startswith("session:ttl"):
+            try:
+                ttl = max(30, min(PLUGIN_SESSION_TTL_MAX, int(raw.split(None, 1)[1])))
+            except Exception:
+                raise ValueError("session:ttl ожидает секунды от 30 до 2592000.")
+            if session_id:
+                expires = (utcnow() + timedelta(seconds=ttl)).isoformat()
+                await db_execute_strict("UPDATE bob_plugin_sessions SET expires_at=?,updated_at=? WHERE id=? AND plugin_id=? AND owner_id=?",
+                                        (expires, _plugin_utc_iso(), session_id, plugin_id, owner_uid))
+        elif raw.lower() == "session:lock":
+            lock_requested = True
+        elif raw.lower().startswith("session:set"):
+            match = re.fullmatch(r"session:set\s+([A-Za-z][A-Za-z0-9_]{0,39})\s*=\s*(.+)", raw, re.I)
+            if not match:
+                raise ValueError("Формат: session:set hp = 100")
+            key, value = match.group(1), match.group(2).strip()
+            if len(state) >= 100 and key not in state:
+                raise ValueError("В сессии максимум 100 переменных.")
+            state[key] = value[:500]
+        elif raw.lower().startswith("counter:"):
+            match = re.fullmatch(r"counter:\s*([A-Za-z][A-Za-z0-9_]{0,39})\s*([+-])=\s*(-?\d{1,9})", raw, re.I)
+            if not match:
+                raise ValueError("Формат: counter: hp -= 10")
+            key, op, amount = match.group(1), match.group(2), int(match.group(3))
+            try:
+                current = int(state.get(key, 0))
+            except Exception:
+                current = 0
+            state[key] = max(-10**9, min(10**9, current + (amount if op == "+" else -amount)))
+        elif raw.lower().startswith("turn:"):
+            value = raw.split(":", 1)[1].strip()
+            if value.lower() == "next" and session:
+                participants = [session.get("creator_id"), session.get("target_id")]
+                current = session.get("current_turn")
+                next_turn = next((x for x in participants if x and x != current), participants[0])
+            elif value.lower() in ("author", "creator"):
+                next_turn = session.get("creator_id") if session else actor_id
+            elif value.lower() == "target":
+                next_turn = target_id
+            else:
+                try:
+                    next_turn = int(value.strip("{}"))
+                except Exception:
+                    next_turn = None
+            if next_turn:
+                if session_id:
+                    await db_execute_strict("UPDATE bob_plugin_sessions SET current_turn=?,updated_at=? WHERE id=? AND plugin_id=? AND owner_id=?",
+                                            (next_turn, _plugin_utc_iso(), session_id, plugin_id, owner_uid))
+                if session:
+                    session["current_turn"] = next_turn
+        elif raw.lower().startswith("send:"):
+            match = re.fullmatch(r"send:\s*user\s+(.+?)\s*=>\s*(.*)", raw, re.I)
+            if not match:
+                raise ValueError("Формат: send: user {target.id} => текст")
+            dest = match.group(1).strip().strip("{}")
+            if dest == "target.id":
+                dest = target_id
+            elif dest == "user.id":
+                dest = actor_id
+            await _plugin_outbound_send(bot, plugin_id, owner_uid, actor_id, dest, match.group(2))
+        elif raw.lower().startswith("edit:"):
+            match = re.fullmatch(r"edit:\s*message\.id\s*=>\s*(.*)", raw, re.I)
+            if not match or not action_message:
+                raise ValueError("edit: разрешён только для сообщения, созданного этим действием.")
+            await bot.edit_message_text(chat_id=action_message.chat.id,
+                                        message_id=action_message.message_id,
+                                        text=match.group(1)[:3500], reply_markup=None)
+    if session_id:
+        await db_execute_strict(
+            "UPDATE bob_plugin_sessions SET state_json=?,updated_at=? WHERE id=? AND plugin_id=? AND owner_id=? AND status='active'",
+            (json.dumps(state, ensure_ascii=False)[:12000], _plugin_utc_iso(), session_id, plugin_id, owner_uid)
+        )
+        fresh = await _plugin_load_session(session_id, plugin_id, owner_uid)
+        if fresh:
+            session = fresh
+    return session, session_id, lock_requested
+
+
+async def _plugin_prepare_output(response, message, bot, plugin_id, owner_uid, target=None,
+                                 session=None, action_message=None):
+    visible, rows, only, directives = _plugin_split_program(response)
+    session, session_id, _ = await _plugin_execute_directives(
+        directives, message, bot, plugin_id, owner_uid, session, target, action_message
+    )
+    rendered = await render_plugin_response(visible, message, bot, plugin_id, owner_uid,
+                                            session=(session or {}).get("state", {}),
+                                            target=target)
+    return rendered, rows, only, session_id
+
+
+@router.callback_query(F.data.startswith("bps:"))
+async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
+    token = (call.data or "").split(":", 1)[1][:32]
+    row = await db_fetchone_strict(
+        """SELECT plugin_id,owner_id,action,chat_id,message_id,allowed_user_id,author_id,
+           target_id,session_id,expires_at FROM bob_plugin_actions WHERE id=?""", (token,)
+    )
+    if not row:
+        await call.answer("Кнопка устарела или уже использована.", show_alert=True)
+        return
+    plugin_id, owner_uid, action, chat_id, message_id, allowed_uid, author_id, target_id, session_id, expires_at = row
+    if _plugin_expired(expires_at):
+        await db_execute_strict("DELETE FROM bob_plugin_actions WHERE id=?", (token,))
+        await call.answer("Срок действия кнопки истёк.", show_alert=True)
+        return
+    if not call.message or call.message.chat.id != chat_id or call.message.message_id != message_id:
+        await call.answer("Эта кнопка относится к другому сообщению.", show_alert=True)
+        return
+    actor_id = call.from_user.id
+    if allowed_uid and actor_id != allowed_uid:
+        await call.answer("Это действие доступно другому участнику.", show_alert=True)
+        return
+    session = await _plugin_load_session(session_id, plugin_id, owner_uid) if session_id else None
+    if session_id and not session:
+        await call.answer("Сессия завершена или истекла.", show_alert=True)
+        return
+    if session and session.get("current_turn") and int(session["current_turn"]) != actor_id:
+        await call.answer("Сейчас не ваш ход.", show_alert=True)
+        return
+    lock = _plugin_session_locks.setdefault(session_id or token, asyncio.Lock())
+    if lock.locked():
+        await call.answer("Действие уже выполняется.", show_alert=True)
+        return
+    async with lock:
+        # One-time callback token prevents replay and duplicate delivery.
+        await db_execute_strict("DELETE FROM bob_plugin_actions WHERE id=?", (token,))
+        rules_row = await db_fetchone_strict(
+            "SELECT source FROM bob_plugins WHERE id=? AND owner_id=? AND enabled=1 AND approved=1",
+            (plugin_id, owner_uid)
+        )
+        if not rules_row:
+            await call.answer("Плагин выключен или недоступен.", show_alert=True)
+            return
+        try:
+            rules = parse_plugin_source(rules_row[0])
+            event = next((r for r in rules if r["kind"] == "event" and r["trigger"] == action), None)
+            if not event:
+                await call.answer("Для этого действия нет обработчика on:" + action, show_alert=True)
+                return
+            pseudo = SimpleNamespace(
+                from_user=call.from_user, chat=call.message.chat, reply_to_message=None,
+                message_id=call.message.message_id, text=call.message.text or "",
+                caption=None, date=utcnow(), business_connection_id=None
+            )
+            target = SimpleNamespace(id=target_id, full_name=str(target_id), username=None) if target_id else None
+            rendered, button_rows, only, new_session_id = await _plugin_prepare_output(
+                event["response"], pseudo, bot, plugin_id, owner_uid, target,
+                session, call.message
+            )
+            keyboard = await _plugin_create_action_rows(
+                plugin_id, owner_uid, call.message, button_rows, only, author_id, target_id,
+                new_session_id or session_id
+            )
+            await call.message.edit_text(rendered or " ", reply_markup=keyboard)
+            await _plugin_audit(plugin_id, owner_uid, actor_id, target_id, "callback:" + action,
+                                "session=" + str(session_id or ""))
+            await call.answer("Готово.")
+        except Exception as error:
+            log.exception("BobScript action failed: plugin=%s action=%s", plugin_id, action)
+            await call.answer("Ошибка действия: " + str(error)[:160], show_alert=True)
+
+
+@router.message(Command("plugin_consent"), F.chat.type == "private")
+async def bobscript_consent_command(message: Message, command: CommandObject):
+    arg = (command.args or "").strip().lower()
+    if arg not in ("on", "off"):
+        await message.answer("Использование: /plugin_consent on или /plugin_consent off")
+        return
+    if arg == "on":
+        await db_execute_strict(
+            "INSERT INTO bob_plugin_consents(owner_id,user_id,accepted_at) VALUES(?,?,?) "
+            "ON CONFLICT(owner_id,user_id) DO UPDATE SET accepted_at=excluded.accepted_at",
+            (owner_id, message.from_user.id, _plugin_utc_iso())
+        )
+        await message.answer("✅ Согласие на личные сообщения от плагинов владельца бота включено.")
+    else:
+        await db_execute_strict("DELETE FROM bob_plugin_consents WHERE owner_id=? AND user_id=?",
+                                (owner_id, message.from_user.id))
+        await message.answer("Согласие отозвано.")
+
+
+
 def plugin_help_text():
     return (
         "🧩 <b>Плагины BobMod</b>\n"
@@ -9239,6 +9676,12 @@ def plugin_help_text():
         "<code>/plugin_vars ID</code> / <code>/plugin_var_delete ID KEY</code> — список/удаление.\n"
         "<code>/plugin_ai Название | задача</code> — AI (Premium, 2 успешных плагина в неделю).\n\n"
         "Правила:\n<code>.hello => Привет, {args}!</code>\n<code>contains: цена => Здравствуйте!</code>\n"
+        "Интерактивность: <code>button: ✅ Да | action:yes</code>, <code>on:yes => Ответ</code>, "
+        "<code>only: target</code>, <code>buttons:clear</code>. Сессии: <code>session:create game_{user.id}_{target.id}</code>, "
+        "<code>session:ttl 300</code>, <code>session:set hp = 100</code>, <code>counter: hp -= 10</code>, "
+        "<code>turn: next</code>, <code>session:lock</code>. Личные сообщения: <code>send: user {target.id} => текст</code>; "
+        "получатель должен дать согласие через <code>/plugin_consent on</code>. "
+        "Обновление: <code>edit: message.id => текст</code> (только сообщение текущего действия).\n"
         "<code>equals: привет => Привет!</code> · <code>startswith: привет => Привет!</code> · <code>regex: ^цена\\s+\\d+ => {args}</code>\n"
         "Многострочный ответ: <code>.hello =></code> и строки с отступом; можно также использовать <code>\\n</code>.\n"
         "Аргументы: <code>{args}</code>, <code>{arg1}</code> … <code>{arg10}</code>. Фильтры: <code>.hello => {args | bold}</code> или <code>.hello текст | mono</code>.\n"
