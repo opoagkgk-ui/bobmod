@@ -9379,12 +9379,12 @@ def _plugin_split_program(source):
     return "\n".join(visible).strip(), rows, only, directives
 
 
-def _plugin_session_id(template, message, target=None):
+def _plugin_session_id(template, message, target=None, user_id_override=None, target_id_override=None):
     user = getattr(message, "from_user", None)
     reply_user = target or getattr(getattr(message, "reply_to_message", None), "from_user", None)
     values = {
-        "user.id": str(getattr(user, "id", "")),
-        "target.id": str(getattr(reply_user, "id", "")),
+        "user.id": str(user_id_override if user_id_override is not None else getattr(user, "id", "")),
+        "target.id": str(target_id_override if target_id_override is not None else getattr(reply_user, "id", "")),
         "chat.id": str(getattr(getattr(message, "chat", None), "id", "")),
     }
     result = str(template)
@@ -9481,7 +9481,8 @@ async def _plugin_outbound_send(bot, plugin_id, owner_uid, actor_id, target_id, 
 
 
 async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_uid,
-                                     session, target, action_message=None):
+                                     session, target, action_message=None,
+                                     session_creator_id=None, session_target_id=None):
     session_id = session.get("id") if session else None
     state = dict(session.get("state", {})) if session else {}
     actor_id = getattr(getattr(message, "from_user", None), "id", None)
@@ -9493,7 +9494,11 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
             continue
         if raw.lower().startswith("session:create"):
             spec = raw.split(None, 1)[1] if len(raw.split(None, 1)) > 1 else ""
-            session_id = _plugin_session_id(spec, message, target)
+            creator_id = session_creator_id or actor_id or owner_uid
+            participant_target_id = session_target_id if session_target_id is not None else target_id
+            session_id = _plugin_session_id(spec, message, target,
+                                            user_id_override=creator_id,
+                                            target_id_override=participant_target_id)
             now = utcnow()
             expires = (now + timedelta(seconds=ttl)).isoformat()
             await db_execute_strict(
@@ -9503,11 +9508,11 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
                    ON CONFLICT(id) DO UPDATE SET state_json='{}',current_turn=excluded.current_turn,
                    expires_at=excluded.expires_at,status='active',updated_at=excluded.updated_at
                    WHERE bob_plugin_sessions.plugin_id=excluded.plugin_id AND bob_plugin_sessions.owner_id=excluded.owner_id""",
-                (session_id, plugin_id, owner_uid, actor_id or owner_uid, target_id,
-                 getattr(getattr(message, "chat", None), "id", None), actor_id, expires, now.isoformat(), now.isoformat())
+                (session_id, plugin_id, owner_uid, creator_id, participant_target_id,
+                 getattr(getattr(message, "chat", None), "id", None), creator_id, expires, now.isoformat(), now.isoformat())
             )
-            session = {"id": session_id, "state": {}, "current_turn": actor_id,
-                       "creator_id": actor_id or owner_uid, "target_id": target_id,
+            session = {"id": session_id, "state": {}, "current_turn": creator_id,
+                       "creator_id": creator_id, "target_id": participant_target_id,
                        "chat_id": getattr(getattr(message, "chat", None), "id", None)}
             state = {}
         elif raw.lower().startswith("session:ttl"):
@@ -9602,10 +9607,12 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
 
 
 async def _plugin_prepare_output(response, message, bot, plugin_id, owner_uid, target=None,
-                                 session=None, action_message=None):
+                                 session=None, action_message=None,
+                                 session_creator_id=None, session_target_id=None):
     visible, rows, only, directives = _plugin_split_program(response)
     session, session_id, _ = await _plugin_execute_directives(
-        directives, message, bot, plugin_id, owner_uid, session, target, action_message
+        directives, message, bot, plugin_id, owner_uid, session, target, action_message,
+        session_creator_id, session_target_id
     )
     session_values = (session or {}).get("state", {})
     rendered = await render_plugin_response(visible, message, bot, plugin_id, owner_uid,
@@ -9640,7 +9647,7 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
         await call.answer("Эта кнопка относится к другому сообщению.", show_alert=True)
         return
     actor_id = call.from_user.id
-    if allowed_uid and actor_id != allowed_uid:
+    if allowed_uid not in (None, -1) and actor_id != allowed_uid:
         await call.answer("Это действие доступно другому участнику.", show_alert=True)
         return
     if allowed_uid != -1 and not allowed_uid and (target_id or author_id) and actor_id not in (target_id, author_id):
@@ -9681,7 +9688,8 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
             target = SimpleNamespace(id=target_id, full_name=str(target_id), username=None) if target_id else None
             rendered, button_rows, only, new_session_id = await _plugin_prepare_output(
                 event["response"], pseudo, bot, plugin_id, owner_uid, target,
-                session, call.message
+                session, call.message, session_creator_id=author_id,
+                session_target_id=target_id
             )
             keyboard = await _plugin_create_action_rows(
                 plugin_id, owner_uid, call.message, button_rows, only, author_id, target_id,
