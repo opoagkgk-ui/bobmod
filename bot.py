@@ -459,7 +459,8 @@ async def init_db():
             id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, owner_id INTEGER NOT NULL,
             action TEXT NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
             allowed_user_id INTEGER, author_id INTEGER, target_id INTEGER,
-            session_id TEXT, expires_at TEXT, created_at TEXT NOT NULL
+            session_id TEXT, only_mode TEXT NOT NULL DEFAULT 'participants',
+            expires_at TEXT, created_at TEXT NOT NULL
         )""",
         "CREATE INDEX IF NOT EXISTS idx_bob_plugin_actions_message ON bob_plugin_actions(chat_id,message_id)",
         """CREATE TABLE IF NOT EXISTS bob_plugin_consents (
@@ -505,6 +506,9 @@ async def init_db():
         for col, ddl in (("tier", "TEXT DEFAULT 'bronze'"), ("ad_file_id", "TEXT"), ("ad_kind", "TEXT")):
             if col not in mcols:
                 await _db_execute_raw(f"ALTER TABLE media ADD COLUMN {col} {ddl}")
+        plugin_action_cols = {str(r[1]) for r in await _db_fetchall_strict("PRAGMA table_info(bob_plugin_actions)")}
+        if plugin_action_cols and "only_mode" not in plugin_action_cols:
+            await _db_execute_raw("ALTER TABLE bob_plugin_actions ADD COLUMN only_mode TEXT NOT NULL DEFAULT 'participants'")
     except Exception:
         log.exception("Failed to migrate media_withdrawals schema")
 
@@ -8871,7 +8875,8 @@ def parse_plugin_source(source):
             else:
                 match = PLUGIN_EVENT_RE.fullmatch(line)
                 if match:
-                    kind, trigger, response = "event", match.group(1).lower(), match.group(2)
+                    kind = "turn_event" if line.lower().startswith("on_turn:") else "event"
+                    trigger, response = match.group(1).lower(), match.group(2)
                 else:
                     match = PLUGIN_MATCH_RE.fullmatch(line)
                     if not match:
@@ -8922,12 +8927,12 @@ def parse_plugin_source(source):
     commands = [r["trigger"] for r in rules if r["kind"] == "command"]
     if len(commands) != len(set(commands)):
         raise ValueError("В плагине повторяется имя команды.")
-    events = [r["trigger"] for r in rules if r["kind"] == "event"]
+    events = [r["trigger"] for r in rules if r["kind"] in ("event", "turn_event")]
     if len(events) != len(set(events)):
         raise ValueError("В плагине повторяется имя обработчика on:.")
     event_names = set(events)
     for rule in rules:
-        if rule["kind"] not in ("command", "event"):
+        if rule["kind"] not in ("command", "event", "turn_event"):
             continue
         _, action_rows, _, _ = _plugin_split_program(rule["response"])
         missing = sorted({action for row in action_rows for _, action in row if action not in event_names})
@@ -9463,10 +9468,10 @@ async def _plugin_create_action_rows(plugin_id, owner_uid, message, rows, only, 
             allowed = target_id if only == "target" else author_id if only == "author" else (-1 if only == "any" else None)
             await db_execute_strict(
                 """INSERT INTO bob_plugin_actions(id,plugin_id,owner_id,action,chat_id,message_id,
-                   allowed_user_id,author_id,target_id,session_id,expires_at,created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   allowed_user_id,author_id,target_id,session_id,only_mode,expires_at,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (token, plugin_id, owner_uid, action, message.chat.id, message.message_id,
-                 allowed, author_id, target_id, session_id,
+                 allowed, author_id, target_id, session_id, only or "participants",
                  (utcnow() + timedelta(seconds=PLUGIN_ACTION_TTL_SECONDS)).isoformat(), _plugin_utc_iso())
             )
             keyboard_row.append(InlineKeyboardButton(text=label, callback_data="bps:" + token))
@@ -9654,12 +9659,12 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
     token = (call.data or "").split(":", 1)[1][:32]
     row = await db_fetchone_strict(
         """SELECT plugin_id,owner_id,action,chat_id,message_id,allowed_user_id,author_id,
-           target_id,session_id,expires_at FROM bob_plugin_actions WHERE id=?""", (token,)
+           target_id,session_id,only_mode,expires_at FROM bob_plugin_actions WHERE id=?""", (token,)
     )
     if not row:
         await call.answer("Кнопка устарела или уже использована.", show_alert=True)
         return
-    plugin_id, owner_uid, action, chat_id, message_id, allowed_uid, author_id, target_id, session_id, expires_at = row
+    plugin_id, owner_uid, action, chat_id, message_id, allowed_uid, author_id, target_id, session_id, only_mode, expires_at = row
     if _plugin_expired(expires_at):
         await db_execute_strict("DELETE FROM bob_plugin_actions WHERE id=?", (token,))
         await call.answer("Срок действия кнопки истёк.", show_alert=True)
@@ -9678,7 +9683,7 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
     if session_id and not session:
         await call.answer("Сессия завершена или истекла.", show_alert=True)
         return
-    if session and session.get("current_turn") and int(session["current_turn"]) != actor_id:
+    if only_mode == "turn" and (not session or (session.get("current_turn") and int(session["current_turn"]) != actor_id)):
         await call.answer("Сейчас не ваш ход.", show_alert=True)
         return
     lock = _plugin_session_locks.setdefault(session_id or token, asyncio.Lock())
@@ -9702,9 +9707,14 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
             return
         try:
             rules = parse_plugin_source(rules_row[0])
-            event = next((r for r in rules if r["kind"] == "event" and r["trigger"] == action), None)
+            event = next((r for r in rules if r["kind"] in ("event", "turn_event") and r["trigger"] == action), None)
             if not event:
                 await call.answer("Для этого действия нет обработчика on:" + action, show_alert=True)
+                return
+            if event["kind"] == "turn_event" and (
+                not session or (session.get("current_turn") and int(session["current_turn"]) != actor_id)
+            ):
+                await call.answer("Это действие доступно только в ваш ход.", show_alert=True)
                 return
             pseudo = SimpleNamespace(
                 from_user=call.from_user, chat=call.message.chat, reply_to_message=None,
