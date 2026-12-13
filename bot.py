@@ -9365,6 +9365,10 @@ def _plugin_split_program(source):
         elif re.match(r"^(session:create|session:ttl|session:lock|session:set|counter:|turn:|send:|edit:)", line, re.I):
             directives.append(("instruction", line))
         else:
+            counter_tokens = re.findall(r"\{counter:\s*[A-Za-z][A-Za-z0-9_]{0,39}\s*[+-]=\s*-?\d{1,9}\}", raw, re.I)
+            for counter_token in counter_tokens:
+                directives.append(("instruction", counter_token[1:-1]))
+                raw = raw.replace(counter_token, "")
             visible.append(raw)
     if current:
         rows.append(current)
@@ -9434,7 +9438,7 @@ async def _plugin_create_action_rows(plugin_id, owner_uid, message, rows, only, 
         keyboard_row = []
         for label, action in row:
             token = secrets.token_urlsafe(12).replace("-", "a").replace("_", "b")[:20]
-            allowed = target_id if only == "target" else author_id if only == "author" else None
+            allowed = target_id if only == "target" else author_id if only == "author" else (-1 if only == "any" else None)
             await db_execute_strict(
                 """INSERT INTO bob_plugin_actions(id,plugin_id,owner_id,action,chat_id,message_id,
                    allowed_user_id,author_id,target_id,session_id,expires_at,created_at)
@@ -9520,6 +9524,8 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
             if not match:
                 raise ValueError("Формат: session:set hp = 100")
             key, value = match.group(1), match.group(2).strip()
+            if not session_id:
+                raise ValueError("Сначала создай сессию через session:create.")
             if len(state) >= 100 and key not in state:
                 raise ValueError("В сессии максимум 100 переменных.")
             state[key] = value[:500]
@@ -9528,6 +9534,8 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
             if not match:
                 raise ValueError("Формат: counter: hp -= 10")
             key, op, amount = match.group(1), match.group(2), int(match.group(3))
+            if not session_id:
+                raise ValueError("counter: требует активную сессию.")
             try:
                 current = int(state.get(key, 0))
             except Exception:
@@ -9535,6 +9543,8 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
             state[key] = max(-10**9, min(10**9, current + (amount if op == "+" else -amount)))
         elif raw.lower().startswith("turn:"):
             value = raw.split(":", 1)[1].strip()
+            if "," in value:
+                value = value.split(",", 1)[0].strip()
             if value.lower() == "next" and session:
                 participants = [session.get("creator_id"), session.get("target_id")]
                 current = session.get("current_turn")
@@ -9565,14 +9575,18 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
                 dest = target_id
             elif dest == "user.id":
                 dest = actor_id
-            await _plugin_outbound_send(bot, plugin_id, owner_uid, actor_id, dest, match.group(2))
+            send_text = await render_plugin_response(match.group(2), message, bot, plugin_id, owner_uid,
+                                                      session=state, target=target)
+            await _plugin_outbound_send(bot, plugin_id, owner_uid, actor_id, dest, send_text)
         elif raw.lower().startswith("edit:"):
             match = re.fullmatch(r"edit:\s*message\.id\s*=>\s*(.*)", raw, re.I)
             if not match or not action_message:
                 raise ValueError("edit: разрешён только для сообщения, созданного этим действием.")
+            edit_text = await render_plugin_response(match.group(1), message, bot, plugin_id, owner_uid,
+                                                      session=state, target=target)
             await bot.edit_message_text(chat_id=action_message.chat.id,
                                         message_id=action_message.message_id,
-                                        text=match.group(1)[:3500], reply_markup=None)
+                                        text=edit_text[:3500], reply_markup=None)
     if session_id:
         await db_execute_strict(
             "UPDATE bob_plugin_sessions SET state_json=?,updated_at=? WHERE id=? AND plugin_id=? AND owner_id=? AND status='active'",
@@ -9590,10 +9604,18 @@ async def _plugin_prepare_output(response, message, bot, plugin_id, owner_uid, t
     session, session_id, _ = await _plugin_execute_directives(
         directives, message, bot, plugin_id, owner_uid, session, target, action_message
     )
+    session_values = (session or {}).get("state", {})
     rendered = await render_plugin_response(visible, message, bot, plugin_id, owner_uid,
-                                            session=(session or {}).get("state", {}),
-                                            target=target)
-    return rendered, rows, only, session_id
+                                            session=session_values, target=target)
+    rendered_rows = []
+    for row in rows:
+        rendered_row = []
+        for label, action in row:
+            dynamic_label = await render_plugin_response(label, message, bot, plugin_id, owner_uid,
+                                                         session=session_values, target=target)
+            rendered_row.append((dynamic_label[:64] or "Действие", action))
+        rendered_rows.append(rendered_row)
+    return rendered, rendered_rows, only, session_id
 
 
 @router.callback_query(F.data.startswith("bps:"))
@@ -9618,7 +9640,7 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
     if allowed_uid and actor_id != allowed_uid:
         await call.answer("Это действие доступно другому участнику.", show_alert=True)
         return
-    if not allowed_uid and (target_id or author_id) and actor_id not in (target_id, author_id):
+    if allowed_uid != -1 and not allowed_uid and (target_id or author_id) and actor_id not in (target_id, author_id):
         await call.answer("Это действие доступно только участникам.", show_alert=True)
         return
     session = await _plugin_load_session(session_id, plugin_id, owner_uid) if session_id else None
