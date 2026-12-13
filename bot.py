@@ -9547,15 +9547,16 @@ async def _plugin_execute_directives(directives, message, bot, plugin_id, owner_
             value = raw.split(":", 1)[1].strip()
             if "," in value:
                 value = value.split(",", 1)[0].strip()
+            value = value.strip("{}").strip()
             if value.lower() == "next" and session:
                 participants = [session.get("creator_id"), session.get("target_id")]
                 current = session.get("current_turn")
                 next_turn = next((x for x in participants if x and x != current), participants[0])
             elif value.lower() in ("author", "creator"):
                 next_turn = session.get("creator_id") if session else actor_id
-            elif value.lower() in ("target", "user2"):
+            elif value.lower() in ("target", "user2", "target.id"):
                 next_turn = target_id
-            elif value.lower() in ("user1", "creator"):
+            elif value.lower() in ("user1", "creator", "user.id", "author"):
                 next_turn = session.get("creator_id") if session else actor_id
             else:
                 try:
