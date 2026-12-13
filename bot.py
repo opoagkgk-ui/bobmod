@@ -1085,15 +1085,33 @@ async def cb_comp(call: CallbackQuery):
             details=f"days={days}; total={total}; granted={granted}; notified={notified}; "
                     f"notify_failed={notify_failed}; failed={failed}"
         )
+        report_sent = False
+        report_text = (
+            f"BobMod — отчёт компенсации Premium\\n"
+            f"Срок: {days} дн.\\nОбработано: {processed}/{total}\\n"
+            f"Выдано: {granted}\\nУведомления доставлены: {notified}\\n"
+            f"Уведомления не доставлены: {notify_failed}\\nОшибки выдачи: {failed}\\n\\n"
+            + "\\n".join(history)
+        )
+        try:
+            await bot_ref.send_document(
+                owner_id,
+                BufferedInputFile(report_text.encode("utf-8"), filename=f"compensation_{days}d_report.txt"),
+                caption="📄 Полный отчёт по каждому пользователю."
+            )
+            report_sent = True
+        except Exception as report_error:
+            log.warning("Compensation report delivery failed: %s", report_error)
         await call.message.edit_text(
-            "🏁 <b>Выдача компенсации завершена</b>\n"
-            f"⏳ Срок: <b>{days} дн.</b>\n"
-            f"👥 Обработано: <b>{processed}/{total}</b>\n"
-            f"💎 Premium выдано: <b>{granted}</b>\n"
-            f"📨 Уведомления доставлены: <b>{notified}</b>\n"
-            f"📭 Не доставлено уведомлений: <b>{notify_failed}</b>\n"
-            f"❌ Ошибок выдачи: <b>{failed}</b>\n\n"
-            "<b>Последние операции:</b>\n" + "\n".join(history[-8:])
+            "🏁 <b>Выдача компенсации завершена</b>\\n"
+            f"⏳ Срок: <b>{days} дн.</b>\\n"
+            f"👥 Обработано: <b>{processed}/{total}</b>\\n"
+            f"💎 Premium выдано: <b>{granted}</b>\\n"
+            f"📨 Уведомления доставлены: <b>{notified}</b>\\n"
+            f"📭 Не доставлено уведомлений: <b>{notify_failed}</b>\\n"
+            f"❌ Ошибок выдачи: <b>{failed}</b>\\n"
+            f"📄 Полный отчёт: <b>{'отправлен' if report_sent else 'не удалось отправить'}</b>\\n\\n"
+            "<b>Последние операции:</b>\\n" + "\\n".join(history[-8:])
         )
     finally:
         comp_running.discard(owner_id)
