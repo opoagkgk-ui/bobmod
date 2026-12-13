@@ -881,6 +881,67 @@ async def grant_premium(user_id, hours=0, days=0, minutes=0, ensure=True):
     return new_until
 
 
+@router.message(Command("comp"))
+async def cmd_comp(message: Message):
+    """Выдать всем зарегистрированным пользователям 2 дня Premium в качестве компенсации."""
+    if not message.from_user or message.from_user.id != owner_id:
+        await message.answer("⛔ Эта команда доступна только владельцу бота.")
+        return
+
+    rows = await db_fetchall("SELECT user_id FROM users ORDER BY joined_at")
+    if not rows:
+        await message.answer("Пока нет зарегистрированных пользователей.")
+        return
+
+    await message.answer(
+        f"🎁 Начинаю выдачу компенсации: 2 дня Premium для {len(rows)} пользователей."
+    )
+
+    granted = 0
+    notified = 0
+    failed = 0
+    for row in rows:
+        uid = int(row[0])
+        try:
+            await grant_premium(uid, days=2, ensure=False)
+            granted += 1
+            try:
+                await bot_ref.send_message(
+                    uid,
+                    "🎁 <b>Вы получили 2 дня Premium в качестве компенсации!</b>\n"
+                    "Спасибо, что пользуетесь BobMod 💎"
+                )
+                notified += 1
+            except TelegramRetryAfter as error:
+                await asyncio.sleep(float(error.retry_after) + 0.2)
+                try:
+                    await bot_ref.send_message(
+                        uid,
+                        "🎁 <b>Вы получили 2 дня Premium в качестве компенсации!</b>\n"
+                        "Спасибо, что пользуетесь BobMod 💎"
+                    )
+                    notified += 1
+                except Exception as send_error:
+                    log.info("Compensation notice failed for %s: %s", uid, send_error)
+            except Exception as send_error:
+                log.info("Compensation notice failed for %s: %s", uid, send_error)
+            await asyncio.sleep(0.05)
+        except Exception:
+            failed += 1
+            log.exception("Compensation premium grant failed for user_id=%s", uid)
+
+    await log_admin(
+        "compensation_premium",
+        details=f"days=2; granted={granted}; notified={notified}; failed={failed}"
+    )
+    await message.answer(
+        "✅ <b>Компенсация завершена.</b>\n"
+        f"💎 Premium выдано: <b>{granted}</b>\n"
+        f"📨 Уведомления доставлены: <b>{notified}</b>\n"
+        f"⚠️ Ошибок выдачи: <b>{failed}</b>"
+    )
+
+
 async def revoke_premium(user_id):
     await db_execute(
         "UPDATE user_limits SET is_premium=0, premium_until=NULL WHERE user_id=?", (user_id,)
