@@ -8768,7 +8768,7 @@ PLUGIN_NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9 _-]{2,40}$")
 PLUGIN_RULE_RE = re.compile(r"^\.([a-zA-Z0-9_]{1,32})\s*=>\s*(.*)$")
 PLUGIN_MATCH_RE = re.compile(r"^(contains|equals|startswith|regex):\s*(.{1,120}?)\s*=>\s*(.*)$", re.I)
 PLUGIN_UI_RE = re.compile(r"^ui:(main|help|ping|id)\s*=>\s*(.*)$", re.I)
-PLUGIN_EVENT_RE = re.compile(r"^on:([a-zA-Z0-9_-]{1,32})\s*=>\s*(.*)$", re.I)
+PLUGIN_EVENT_RE = re.compile(r"^on(?:_turn)?:([a-zA-Z0-9_-]{1,32})\s*=>\s*(.*)$", re.I)
 PLUGIN_ACTION_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 PLUGIN_SESSION_KEY_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,39}$")
 _plugin_session_locks = {}
@@ -8909,6 +8909,8 @@ def parse_plugin_source(source):
             raise ValueError("Ответ одного правила не может быть длиннее 2000 символов.")
         if kind == "ui" and trigger == "main":
             _parse_plugin_main_ui(response)
+        if kind in ("command", "event"):
+            _plugin_split_program(response)
         if kind in ("contains", "equals", "startswith") and len(trigger) > 120:
             raise ValueError("Условие слишком длинное.")
         rules.append({"kind": kind, "trigger": trigger.casefold() if kind != "regex" else trigger,
@@ -9730,7 +9732,7 @@ def plugin_help_text():
         "<code>/plugin_vars ID</code> / <code>/plugin_var_delete ID KEY</code> — список/удаление.\n"
         "<code>/plugin_ai Название | задача</code> — AI (Premium, 2 успешных плагина в неделю).\n\n"
         "Правила:\n<code>.hello => Привет, {args}!</code>\n<code>contains: цена => Здравствуйте!</code>\n"
-        "Интерактивность: <code>button: ✅ Да | action:yes</code>, <code>on:yes => Ответ</code>, "
+        "Интерактивность: <code>button: ✅ Да | action:yes</code>, <code>on:yes => Ответ</code> или <code>on_turn:shoot => Ответ</code>, "
         "<code>only: target</code>, <code>buttons:clear</code>. Сессии: <code>session:create game_{user.id}_{target.id}</code>, "
         "<code>session:ttl 300</code>, <code>session:set hp = 100</code>, <code>counter: hp -= 10</code>, "
         "<code>turn: next</code>, <code>session:lock</code>. Личные сообщения: <code>send: user {target.id} => текст</code>; "
