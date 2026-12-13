@@ -9484,19 +9484,17 @@ async def _plugin_outbound_send(bot, plugin_id, owner_uid, actor_id, target_id, 
     if not consent:
         raise ValueError("Получатель ещё не дал согласие на личные сообщения от плагинов этого владельца.")
     hour = utcnow().replace(minute=0, second=0, microsecond=0).isoformat()
-    row = await db_fetchone_strict(
-        "SELECT sent_count FROM bob_plugin_outbound_limits WHERE owner_id=? AND user_id=? AND window_start=?",
-        (owner_uid, int(target_id), hour)
-    )
-    if int(row[0] if row else 0) >= PLUGIN_OUTBOUND_PER_HOUR:
-        raise ValueError("Превышен лимит исходящих сообщений: 10 в час одному получателю.")
-    await bot.send_message(int(target_id), str(text_value)[:3500])
-    await db_execute_strict(
+    quota = await db_fetchone_strict(
         """INSERT INTO bob_plugin_outbound_limits(owner_id,user_id,window_start,sent_count)
            VALUES(?,?,?,1) ON CONFLICT(owner_id,user_id,window_start)
-           DO UPDATE SET sent_count=sent_count+1""",
-        (owner_uid, int(target_id), hour)
+           DO UPDATE SET sent_count=sent_count+1
+           WHERE bob_plugin_outbound_limits.sent_count < ?
+           RETURNING sent_count""",
+        (owner_uid, int(target_id), hour, PLUGIN_OUTBOUND_PER_HOUR)
     )
+    if not quota:
+        raise ValueError("Превышен лимит исходящих сообщений: 10 в час одному получателю.")
+    await bot.send_message(int(target_id), str(text_value)[:3500])
     await _plugin_audit(plugin_id, owner_uid, actor_id, target_id, "send", str(text_value)[:500])
 
 
@@ -9629,6 +9627,8 @@ async def _plugin_prepare_output(response, message, bot, plugin_id, owner_uid, t
                                  session=None, action_message=None,
                                  session_creator_id=None, session_target_id=None):
     visible, rows, only, directives = _plugin_split_program(response)
+    if rows and only == "target" and not getattr(target, "id", None):
+        raise ValueError("only: target требует ответ на сообщение пользователя.")
     session, session_id, _, edited_text = await _plugin_execute_directives(
         directives, message, bot, plugin_id, owner_uid, session, target, action_message,
         session_creator_id, session_target_id
@@ -9686,8 +9686,13 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
         await call.answer("Действие уже выполняется.", show_alert=True)
         return
     async with lock:
-        # One-time callback token prevents replay and duplicate delivery.
-        await db_execute_strict("DELETE FROM bob_plugin_actions WHERE id=?", (token,))
+        # Atomic one-time claim prevents replay across concurrent callback handlers.
+        claimed_action = await db_fetchone_strict(
+            "DELETE FROM bob_plugin_actions WHERE id=? RETURNING id", (token,)
+        )
+        if not claimed_action:
+            await call.answer("Это действие уже было обработано.", show_alert=True)
+            return
         rules_row = await db_fetchone_strict(
             "SELECT source FROM bob_plugins WHERE id=? AND owner_id=? AND enabled=1 AND approved=1",
             (plugin_id, owner_uid)
