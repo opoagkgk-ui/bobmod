@@ -9691,13 +9691,6 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
         await call.answer("Действие уже выполняется.", show_alert=True)
         return
     async with lock:
-        # Atomic one-time claim prevents replay across concurrent callback handlers.
-        claimed_action = await db_fetchone_strict(
-            "DELETE FROM bob_plugin_actions WHERE id=? RETURNING id", (token,)
-        )
-        if not claimed_action:
-            await call.answer("Это действие уже было обработано.", show_alert=True)
-            return
         rules_row = await db_fetchone_strict(
             "SELECT source FROM bob_plugins WHERE id=? AND owner_id=? AND enabled=1 AND approved=1",
             (plugin_id, owner_uid)
@@ -9715,6 +9708,13 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
                 not session or (session.get("current_turn") and int(session["current_turn"]) != actor_id)
             ):
                 await call.answer("Это действие доступно только в ваш ход.", show_alert=True)
+                return
+            # Atomic one-time claim prevents replay across concurrent callback handlers.
+            claimed_action = await db_fetchone_strict(
+                "DELETE FROM bob_plugin_actions WHERE id=? RETURNING id", (token,)
+            )
+            if not claimed_action:
+                await call.answer("Это действие уже было обработано.", show_alert=True)
                 return
             pseudo = SimpleNamespace(
                 from_user=call.from_user, chat=call.message.chat, reply_to_message=None,
