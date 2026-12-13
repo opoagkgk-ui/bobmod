@@ -8881,13 +8881,13 @@ def parse_plugin_source(source):
                         )
                     kind, trigger, response = match.group(1).lower(), match.group(2).strip(), match.group(3)
                     if kind == "regex":
-                    if (len(trigger) > 100 or any(ch in trigger for ch in "()|{}") or len(re.findall(r"[*+?]", trigger)) > 2
-                            or re.search(r"\\[1-9]|[*+?]{2}", trigger)):
-                        raise ValueError("Regex слишком сложный или небезопасный.")
-                    try:
-                        re.compile(trigger, re.I)
-                    except re.error as error:
-                        raise ValueError(f"Некорректный regex: {error}")
+                        if (len(trigger) > 100 or any(ch in trigger for ch in "()|{}") or len(re.findall(r"[*+?]", trigger)) > 2
+                                or re.search(r"\\[1-9]|[*+?]{2}", trigger)):
+                            raise ValueError("Regex слишком сложный или небезопасный.")
+                        try:
+                            re.compile(trigger, re.I)
+                        except re.error as error:
+                            raise ValueError(f"Некорректный regex: {error}")
         if response.strip() in ("...", ""):
             block = []
             while i < len(lines):
@@ -9381,7 +9381,7 @@ async def _plugin_load_session(session_id, plugin_id, owner_uid):
     )
     if not row:
         return None
-    if row[6] != "active" or _plugin_expired(row[5]):
+    if row[7] != "active" or _plugin_expired(row[6]):
         await db_execute_strict(
             "UPDATE bob_plugin_sessions SET status='expired',updated_at=? WHERE id=? AND plugin_id=? AND owner_id=?",
             (_plugin_utc_iso(), session_id, plugin_id, owner_uid)
@@ -9395,7 +9395,7 @@ async def _plugin_load_session(session_id, plugin_id, owner_uid):
         state = {}
     return {"id": row[0], "state": state, "current_turn": row[2],
             "creator_id": row[3], "target_id": row[4], "chat_id": row[5],
-            "expires_at": row[6]}
+            "expires_at": row[6], "status": row[7]}
 
 
 async def _plugin_audit(plugin_id, owner_uid, actor_id, target_id, action, details=""):
@@ -9408,6 +9408,8 @@ async def _plugin_audit(plugin_id, owner_uid, actor_id, target_id, action, detai
 async def _plugin_create_action_rows(plugin_id, owner_uid, message, rows, only, author_id, target_id, session_id=None):
     if not rows:
         return None
+    if only == "target" and not target_id:
+        raise ValueError("only: target требует ответ на сообщение пользователя.")
     keyboard = []
     for row in rows:
         keyboard_row = []
