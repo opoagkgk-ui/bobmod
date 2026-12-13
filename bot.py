@@ -8780,7 +8780,7 @@ PLUGIN_RESERVED_COMMANDS = {
     "help", "whois", "mute", "unmute", "muted", "id", "ping", "note", "game", "nomute",
     "strike", "save", "music", "pub", "fake", "fx", "circle", "anim", "ai", "qr", "stt",
     "tr", "sticker", "стикер", "loud", "громче", "shakal", "шакал", "gif", "гиф",
-    "clone", "клон", "love", "wordle"
+    "clone", "клон", "love", "wordle", "plugin_test"
 }
 PLUGIN_PREMIUM_COMMANDS = {"stt": "расшифровка голосовых сообщений"}
 plugin_input_state = {}
@@ -9289,6 +9289,9 @@ async def run_owner_plugins(message, owner_uid, bot):
                 response, action_rows, action_only, session_id = await _plugin_prepare_output(
                     rule["response"], message, bot, plugin_id, owner_uid, target_user
                 )
+                await _plugin_audit(plugin_id, owner_uid, message.from_user.id,
+                                    getattr(target_user, "id", None), "rule:" + trigger,
+                                    f"kind={kind}; args={raw_args[:200]}; response={response[:300]}")
                 if action_rows:
                     sent = await bot.send_message(
                         chat_id=message.chat.id, text=response or " ",
@@ -9722,6 +9725,62 @@ async def bobscript_action_callback(call: CallbackQuery, bot: Bot):
             await call.answer("Ошибка действия: " + str(error)[:160], show_alert=True)
 
 
+
+
+@router.message(Command("plugin_test"), F.chat.type == "private")
+async def bobscript_sandbox_command(message: Message, command: CommandObject, bot: Bot):
+    parts = (command.args or "").split(maxsplit=1)
+    if len(parts) != 2:
+        await message.answer("Формат: /plugin_test ID .команда аргументы")
+        return
+    plugin_id, test_input = parts
+    row = await db_fetchone_strict(
+        "SELECT source,name FROM bob_plugins WHERE id=? AND owner_id=?",
+        (plugin_id, message.from_user.id)
+    )
+    if not row:
+        await message.answer("Плагин не найден в вашей библиотеке.")
+        return
+    try:
+        rules = parse_plugin_source(row[0])
+        token_parts = test_input.strip().split(maxsplit=1)
+        token = token_parts[0].casefold() if token_parts else ""
+        args_text = token_parts[1] if len(token_parts) > 1 else ""
+        rule = next((item for item in rules
+                     if item["kind"] == "command" and token == "." + item["trigger"]), None)
+        if not rule:
+            await message.answer("Команда не найдена. Песочница сейчас тестирует командные правила .command.")
+            return
+        visible, button_rows, only, directives = _plugin_split_program(rule["response"])
+        fake_message = SimpleNamespace(
+            from_user=message.from_user, chat=message.chat, reply_to_message=None,
+            message_id=message.message_id, text=test_input, caption=None,
+            date=utcnow(), business_connection_id=None
+        )
+        rendered = await render_plugin_response(visible, fake_message, bot, plugin_id,
+                                                 message.from_user.id, args_text)
+        button_lines = [
+            " · ".join(f"{label} → action:{action}" for label, action in row)
+            for row in button_rows
+        ]
+        directive_lines = [raw for kind, raw in directives]
+        report = [
+            f"🧪 <b>Песочница · {esc(row[1])}</b>",
+            "<b>Ответ:</b>",
+            rendered or "<i>(пустой текст)</i>",
+            "<b>Кнопки:</b>",
+            esc("\n".join(button_lines) if button_lines else "нет"),
+            "<b>Действия (не выполнялись):</b>",
+            esc("\n".join(directive_lines) if directive_lines else "нет"),
+            "<i>Тестовый запуск не отправляет сообщения, не меняет сессии и не выполняет действия.</i>",
+        ]
+        await message.answer("\n\n".join(report))
+        await _plugin_audit(plugin_id, message.from_user.id, message.from_user.id, None,
+                            "sandbox:" + rule["trigger"], f"args={args_text[:200]}")
+    except Exception as error:
+        await message.answer("Ошибка проверки: " + esc(str(error)[:500]))
+
+
 @router.message(Command("plugin_consent"), F.chat.type == "private")
 async def bobscript_consent_command(message: Message, command: CommandObject):
     parts = (command.args or "").split()
@@ -9757,7 +9816,8 @@ def plugin_help_text():
         "<code>/plugin_install ID</code> — независимая копия; <code>/plugin_enable ID</code> / <code>/plugin_disable ID</code>; <code>/plugin_delete ID</code>; <code>/plugin_reset</code> — очистить свою библиотеку.\n"
         "<code>/plugin_var ID KEY VALUE</code> — переменная; <code>/plugin_secret ID KEY</code> — секрет (значение отправляется следующим сообщением).\n"
         "<code>/plugin_vars ID</code> / <code>/plugin_var_delete ID KEY</code> — список/удаление.\n"
-        "<code>/plugin_ai Название | задача</code> — AI (Premium, 2 успешных плагина в неделю).\n\n"
+        "<code>/plugin_ai Название | задача</code> — AI (Premium, 2 успешных плагина в неделю).\n"
+        "<code>/plugin_test ID .команда аргументы</code> — безопасный dry-run без отправки сообщений и изменения состояния.\n\n"
         "Правила:\n<code>.hello => Привет, {args}!</code>\n<code>contains: цена => Здравствуйте!</code>\n"
         "Интерактивность: <code>button: ✅ Да | action:yes</code>, <code>on:yes => Ответ</code> или <code>on_turn:shoot => Ответ</code>, "
         "<code>only: target</code>, <code>buttons:clear</code>. Сессии: <code>session:create game_{user.id}_{target.id}</code>, "
