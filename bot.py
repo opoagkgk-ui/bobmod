@@ -8890,7 +8890,10 @@ async def _load_enabled_plugins(owner_uid):
     cached = _plugin_rows_cache.get(owner_uid)
     if cached and now - cached[0] < _PLUGIN_CACHE_TTL:
         return cached[1]
-    rows = await _load_enabled_plugins(owner_uid)
+    rows = await db_fetchall(
+        "SELECT id,source FROM bob_plugins WHERE owner_id=? AND enabled=1 AND approved=1 ORDER BY created_at LIMIT 50",
+        (owner_uid,)
+    )
     rows = tuple(rows)
     _plugin_rows_cache[owner_uid] = (now, rows)
     return rows
@@ -8903,7 +8906,7 @@ def _cached_plugin_rules(plugin_id, source):
             raise cached[2]
         return cached[1]
     try:
-        rules = _cached_plugin_rules(plugin_id, source)
+        rules = parse_plugin_source(source)
     except Exception as error:
         _plugin_rules_cache[plugin_id] = (source, None, error)
         raise
@@ -8966,7 +8969,7 @@ async def run_owner_plugins(message, owner_uid, bot):
     incoming = raw_incoming.casefold()
     for plugin_id, source in rows:
         try:
-            rules = parse_plugin_source(source)
+            rules = _cached_plugin_rules(plugin_id, source)
         except Exception:
             log.exception("Disabling invalid plugin %s", plugin_id)
             await db_execute("UPDATE bob_plugins SET enabled=0 WHERE id=? AND owner_id=?", (plugin_id, owner_uid))
