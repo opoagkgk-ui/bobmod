@@ -156,8 +156,12 @@ sub_cache = {}
 connection_cache = {}
 name_update_lock = asyncio.Lock()
 bot_ref: Bot = None
-db_client = None
-_db_lock = threading.RLock()
+db_client = None  # legacy handle; runtime queries use isolated worker-thread connections
+_db_local = threading.local()
+_db_connections = []
+_db_connections_lock = threading.Lock()
+_DB_MAX_CONCURRENT = 8
+_db_semaphore = asyncio.Semaphore(_DB_MAX_CONCURRENT)
 
 
 # ---------------- Turso DB ----------------
@@ -168,81 +172,99 @@ def _new_turso_connection():
     return libsql.connect(database=TURSO_URL, auth_token=TURSO_TOKEN)
 
 
-def _reconnect_turso_locked():
-    """Reconnect after an expired Hrana stream. Caller must hold _db_lock."""
-    global db_client
-    old_client = db_client
-    db_client = None
-    if old_client is not None:
+def _get_thread_turso_connection():
+    """Each executor thread owns its connection; slow HTTP queries don't block other handlers."""
+    conn = getattr(_db_local, "connection", None)
+    if conn is None:
+        conn = _new_turso_connection()
+        _db_local.connection = conn
+        with _db_connections_lock:
+            _db_connections.append(conn)
+    return conn
+
+
+def _reconnect_thread_turso_connection():
+    """Replace only the current worker thread's expired Turso connection."""
+    old_conn = getattr(_db_local, "connection", None)
+    if old_conn is not None:
         try:
-            old_client.close()
+            old_conn.close()
         except Exception:
             pass
-    db_client = _new_turso_connection()
-    log.warning("Turso connection recreated after an expired/invalid stream")
+    new_conn = _new_turso_connection()
+    _db_local.connection = new_conn
+    with _db_connections_lock:
+        _db_connections.append(new_conn)
+    log.warning("Turso worker connection recreated after an expired/invalid stream")
+
+
+def _close_turso_worker_connections():
+    """Close all pooled worker connections during shutdown."""
+    with _db_connections_lock:
+        connections = list(_db_connections)
+        _db_connections.clear()
+    for conn in connections:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 async def _db_execute_raw(sql: str, args: tuple = ()):
-    """Run libsql off the event loop and recover from expired Turso HTTP streams."""
+    """Run libsql off the event loop with a small pool of independent connections."""
     def _run():
-        global db_client
-        with _db_lock:
-            if db_client is None:
-                db_client = _new_turso_connection()
-
-            busy_retries = 0
-            stream_reconnected = False
-            retry_any = False
-            while True:
+        conn = _get_thread_turso_connection()
+        busy_retries = 0
+        stream_reconnected = False
+        retry_any = False
+        while True:
+            try:
+                cursor = conn.execute(sql, args)
+                rows = cursor.fetchall() if cursor.description is not None else []
+                # Commit writes explicitly so they survive idle connections/reconnects.
+                if not sql.lstrip()[:7].lower().startswith(("select", "pragma", "explain")):
+                    conn.commit()
+                return SimpleNamespace(rows=rows)
+            except Exception as exc:
                 try:
-                    cursor = db_client.execute(sql, args)
-                    rows = cursor.fetchall() if cursor.description is not None else []
-                    # Без commit() записи живут только в открытой транзакции и откатываются
-                    # при простое/переподключении (из-за этого возвращались спины).
-                    if not sql.lstrip()[:7].lower().startswith(("select", "pragma", "explain")):
-                        db_client.commit()
-                    return SimpleNamespace(rows=rows)
-                except Exception as exc:
-                    try:
-                        if db_client is not None:
-                            db_client.rollback()
-                    except Exception:
-                        pass
-                    message = str(exc).lower()
-                    # Turso can expire a long-lived Hrana stream after inactivity.
-                    # Recreate the connection and retry once for this specific error.
-                    if "stream not found" in message or "unknown or expired stream" in message:
-                        if stream_reconnected:
-                            raise
-                        _reconnect_turso_locked()
-                        stream_reconnected = True
-                        continue
-
-                    # Любая другая сетевая ошибка на чтении: один раз пересоздаём соединение и повторяем,
-                    # иначе db_fetchall молча вернёт [] и топ/счётчики покажутся пустыми.
-                    is_read = sql.lstrip()[:7].lower().startswith(("select", "pragma", "explain"))
-                    if is_read and not stream_reconnected and not retry_any:
-                        retry_any = True
-                        log.warning("DB read failed (%s), reconnecting and retrying", exc)
-                        try:
-                            _reconnect_turso_locked()
-                        except Exception:
-                            raise exc
-                        continue
-
-                    retryable_busy = (
-                        "sqlite_busy" in message
-                        or "stream was idle" in message
-                        or "transaction was rolled back" in message
-                        or "retry the transaction" in message
-                    )
-                    if not retryable_busy or busy_retries >= 2:
+                    conn.rollback()
+                except Exception:
+                    pass
+                message = str(exc).lower()
+                if "stream not found" in message or "unknown or expired stream" in message:
+                    if stream_reconnected:
                         raise
-                    busy_retries += 1
-                    import time
-                    time.sleep(0.15 * busy_retries)
+                    _reconnect_thread_turso_connection()
+                    conn = _db_local.connection
+                    stream_reconnected = True
+                    continue
 
-    return await asyncio.to_thread(_run)
+                is_read = sql.lstrip()[:7].lower().startswith(("select", "pragma", "explain"))
+                if is_read and not stream_reconnected and not retry_any:
+                    retry_any = True
+                    log.warning("DB read failed (%s), reconnecting and retrying", exc)
+                    try:
+                        _reconnect_thread_turso_connection()
+                        conn = _db_local.connection
+                    except Exception:
+                        raise exc
+                    continue
+
+                retryable_busy = (
+                    "sqlite_busy" in message
+                    or "stream was idle" in message
+                    or "transaction was rolled back" in message
+                    or "retry the transaction" in message
+                )
+                if not retryable_busy or busy_retries >= 2:
+                    raise
+                busy_retries += 1
+                import time
+                time.sleep(0.15 * busy_retries)
+
+    # Bound concurrency to protect Turso while allowing independent requests in parallel.
+    async with _db_semaphore:
+        return await asyncio.to_thread(_run)
 
 
 async def db_execute(sql: str, args: tuple = ()):
@@ -10184,7 +10206,7 @@ class AnswerSafe(BaseRequestMiddleware):
 
 
 async def main():
-    global bot_ref, db_client
+    global bot_ref
 
     if not api_token:
         raise RuntimeError("Не найден API_TOKEN в .env")
@@ -10193,9 +10215,8 @@ async def main():
     if not TURSO_URL or not TURSO_TOKEN:
         raise RuntimeError("Не найдены TURSO_DATABASE_URL или TURSO_AUTH_TOKEN в .env")
 
-    # Use the libsql connector instead of the legacy libsql_client HTTP package.
-    db_client = _new_turso_connection()
-    log.info("Connected to Turso: %s", TURSO_URL)
+    # Worker threads create and reuse their own bounded Turso connections.
+    log.info("Turso connection pool ready (max concurrent queries: %s)", _DB_MAX_CONCURRENT)
     # Verify the configured endpoint/token before starting the bot handlers.
     probe = await _db_execute_raw("SELECT 1")
     if not probe.rows:
@@ -10230,9 +10251,8 @@ async def main():
         try:
             await bot_ref.session.close()
         finally:
-            if db_client is not None:
-                db_client.close()
-                db_client = None
+            _close_turso_worker_connections()
+            db_client = None
 
 
 if __name__ == "__main__":
