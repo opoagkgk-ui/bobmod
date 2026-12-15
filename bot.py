@@ -737,15 +737,25 @@ async def set_setting(user, key, value):
     _settings_cache.pop(user, None)
 
 
+_ai_settings_cache = {}
+AI_SETTINGS_CACHE_TTL = 15
+
+
 async def get_ai_settings(user_id):
+    hit = _ai_settings_cache.get(user_id)
+    if hit and time.monotonic() - hit[1] < AI_SETTINGS_CACHE_TTL:
+        return dict(hit[0])
     row = await db_fetchone(
         "SELECT mode, custom_prompt, constructor_data, updated_at FROM ai_settings WHERE user_id=?",
         (user_id,)
     )
     if not row:
-        return {"mode": "default", "custom_prompt": None, "constructor_data": None, "updated_at": None}
-    return {"mode": row[0] or "default", "custom_prompt": row[1],
-            "constructor_data": row[2], "updated_at": row[3]}
+        data = {"mode": "default", "custom_prompt": None, "constructor_data": None, "updated_at": None}
+    else:
+        data = {"mode": row[0] or "default", "custom_prompt": row[1],
+                "constructor_data": row[2], "updated_at": row[3]}
+    _ai_settings_cache[user_id] = (data, time.monotonic())
+    return dict(data)
 
 
 async def save_ai_settings(user_id, mode=None, custom_prompt=None, constructor_data=None):
@@ -765,6 +775,7 @@ async def save_ai_settings(user_id, mode=None, custom_prompt=None, constructor_d
     args.append(utcnow().isoformat())
     args.append(user_id)
     await db_execute(f"UPDATE ai_settings SET {', '.join(updates)} WHERE user_id=?", tuple(args))
+    _ai_settings_cache.pop(user_id, None)
 
 
 async def reset_ai_settings(user_id):
@@ -772,6 +783,7 @@ async def reset_ai_settings(user_id):
         "UPDATE ai_settings SET mode='default', custom_prompt=NULL, constructor_data=NULL, updated_at=? WHERE user_id=?",
         (utcnow().isoformat(), user_id)
     )
+    _ai_settings_cache.pop(user_id, None)
 
 
 async def is_blacklisted(owner, user_id):
@@ -866,23 +878,32 @@ async def get_user_card(user_id):
     return row_to_dict(row, USERS_COLS), refs, msgs
 
 
+_premium_cache = {}
+PREMIUM_CACHE_TTL = 5
+
+
 async def is_premium(user_id):
+    hit = _premium_cache.get(user_id)
+    if hit and time.monotonic() - hit[1] < PREMIUM_CACHE_TTL:
+        return hit[0]
     row = await db_fetchone(
         "SELECT is_premium, premium_until FROM user_limits WHERE user_id=?", (user_id,)
     )
     if not row or not row[0] or not row[1]:
-        return False
-    try:
-        until = datetime.fromisoformat(row[1])
-        if until < utcnow():
-            await db_execute(
-                "UPDATE user_limits SET is_premium=0, premium_until=NULL WHERE user_id=?",
-                (user_id,)
-            )
-            return False
-        return True
-    except Exception:
-        return False
+        value = False
+    else:
+        try:
+            until = datetime.fromisoformat(row[1])
+            value = until >= utcnow()
+            if not value:
+                await db_execute(
+                    "UPDATE user_limits SET is_premium=0, premium_until=NULL WHERE user_id=?",
+                    (user_id,)
+                )
+        except Exception:
+            value = False
+    _premium_cache[user_id] = (value, time.monotonic())
+    return value
 
 
 async def get_premium_until(user_id):
@@ -915,6 +936,7 @@ async def grant_premium(user_id, hours=0, days=0, minutes=0, ensure=True):
         "UPDATE user_limits SET is_premium=1, premium_until=? WHERE user_id=?",
         (new_until.isoformat(), user_id)
     )
+    _premium_cache.pop(user_id, None)
     return new_until
 
 
@@ -1157,6 +1179,7 @@ async def revoke_premium(user_id):
     await db_execute(
         "UPDATE user_limits SET is_premium=0, premium_until=NULL WHERE user_id=?", (user_id,)
     )
+    _premium_cache.pop(user_id, None)
     await log_admin("revoke_premium", user_id)
 
 
