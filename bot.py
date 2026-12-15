@@ -6175,8 +6175,8 @@ def _ytdlp_audio(url: str, outdir: str) -> tuple[str, str]:
 
 
 async def _tikwm_audio(url: str, outdir: str) -> tuple[str, str]:
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        r = await client.get("https://www.tikwm.com/api/", params={"url": url})
+    client = _get_http_client(follow_redirects=True)
+    r = await client.get("https://www.tikwm.com/api/", params={"url": url})
         r.raise_for_status()
         data = r.json()
         if data.get("code") != 0:
