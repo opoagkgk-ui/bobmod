@@ -181,6 +181,7 @@ _db_lock = threading.RLock()
 # The DB connection is intentionally single-threaded; media jobs use a small bounded pool.
 _DB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bobmod-db")
 _MEDIA_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="bobmod-media")
+_MEDIA_SEMAPHORE = asyncio.Semaphore(3)
 
 
 # ---------------- Turso DB ----------------
@@ -277,9 +278,10 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
 
 
 async def run_media_blocking(func, *args):
-    """Run blocking media/yt-dlp work in a bounded pool isolated from DB and bot I/O."""
+    """Run blocking media/yt-dlp work with bounded concurrency, isolated from DB and bot I/O."""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_MEDIA_EXECUTOR, func, *args)
+    async with _MEDIA_SEMAPHORE:
+        return await loop.run_in_executor(_MEDIA_EXECUTOR, func, *args)
 
 
 async def db_execute(sql: str, args: tuple = ()):
@@ -6006,7 +6008,7 @@ async def download_video(url: str, outdir: str) -> tuple[str, str]:
     if YTDLP_OK:
         try:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(_MEDIA_EXECUTOR, _ytdlp_download, url, outdir)
+            return await run_media_blocking(_ytdlp_download, url, outdir)
         except Exception as e:
             errors.append(f"yt-dlp: {str(e)[:100]}")
     try:
@@ -6224,7 +6226,7 @@ async def download_audio(url: str, outdir: str) -> tuple[str, str]:
     if YTDLP_OK:
         try:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(_MEDIA_EXECUTOR, _ytdlp_audio, url, outdir)
+            return await run_media_blocking(_ytdlp_audio, url, outdir)
         except Exception as e:
             errors.append(f"yt-dlp: {str(e)[:100]}")
     if "tiktok.com" in url:
@@ -6495,7 +6497,7 @@ async def business_music(message: Message, bot: Bot):
             return
     await edit(f"🔎 <i>Ищу «{esc(query)}» на SoundCloud…</i>")
     try:
-        items = await asyncio.get_running_loop().run_in_executor(_MEDIA_EXECUTOR, _music_search, query)
+        items = await run_media_blocking(_music_search, query)
     except Exception as e:
         log.warning("music search: %s", e)
         items = []
