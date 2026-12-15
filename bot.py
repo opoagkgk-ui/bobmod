@@ -6,6 +6,7 @@ import os
 import random
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import re
 from aiogram.exceptions import TelegramRetryAfter
@@ -145,6 +146,22 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("bobmod")
 router = Router()
 
+# Reuse HTTP connection pools across requests instead of paying a fresh TCP/TLS handshake.
+_HTTP_CLIENTS = {}
+
+def _get_http_client(*, follow_redirects=False):
+    client = _HTTP_CLIENTS.get(follow_redirects)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=60, follow_redirects=follow_redirects)
+        _HTTP_CLIENTS[follow_redirects] = client
+    return client
+
+async def _close_http_clients():
+    clients = list(_HTTP_CLIENTS.values())
+    _HTTP_CLIENTS.clear()
+    if clients:
+        await asyncio.gather(*(client.aclose() for client in clients), return_exceptions=True)
+
 # ---------------- State ----------------
 guess_games = {}
 roulette_games = {}
@@ -159,6 +176,11 @@ name_update_lock = asyncio.Lock()
 bot_ref: Bot = None
 db_client = None
 _db_lock = threading.RLock()
+
+# Keep blocking database and media workloads off asyncio's shared default executor.
+# The DB connection is intentionally single-threaded; media jobs use a small bounded pool.
+_DB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bobmod-db")
+_MEDIA_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="bobmod-media")
 
 
 # ---------------- Turso DB ----------------
@@ -250,7 +272,14 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
                     import time
                     time.sleep(0.15 * busy_retries)
 
-    return await asyncio.to_thread(_run)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_DB_EXECUTOR, _run)
+
+
+async def run_media_blocking(func, *args):
+    """Run blocking media/yt-dlp work in a bounded pool isolated from DB and bot I/O."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_MEDIA_EXECUTOR, func, *args)
 
 
 async def db_execute(sql: str, args: tuple = ()):
@@ -645,8 +674,8 @@ async def ask_ai(prompt: str, user_id: int = None, system_prompt: str = None) ->
             try:
                 if p["name"] == "mistral":
                     await asyncio.sleep(1.1)
-                async with httpx.AsyncClient(timeout=60) as client:
-                    r = await client.post(
+                client = _get_http_client()
+                r = await client.post(
                         p["url"],
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                         json={
@@ -5897,56 +5926,56 @@ async def _cobalt_download(url: str, outdir: str) -> tuple[str, str]:
     ]
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
     last_err = None
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        for ep in endpoints:
-            try:
-                r = await client.post(ep, headers=headers, json={"url": url})
-                if r.status_code != 200:
-                    last_err = f"{ep}: HTTP {r.status_code}"
-                    continue
-                data = r.json()
-                link = data.get("url") or data.get("audio")
-                if not link:
-                    last_err = f"{ep}: нет ссылки"
-                    continue
-                filepath = os.path.join(outdir, f"cobalt_{random.randint(1000, 9999)}.mp4")
-                total = 0
-                async with client.stream("GET", link) as resp:
-                    resp.raise_for_status()
-                    with open(filepath, "wb") as f:
-                        async for chunk in resp.aiter_bytes(65536):
-                            f.write(chunk)
-                            total += len(chunk)
-                            if total > DOWNLOAD_MAX_MB * 1024 * 1024:
-                                raise RuntimeError("Файл превышает допустимый размер")
-                return filepath, "Видео"
-            except Exception as e:
-                last_err = f"{ep}: {e}"
+    client = _get_http_client(follow_redirects=True)
+    for ep in endpoints:
+        try:
+            r = await client.post(ep, headers=headers, json={"url": url})
+            if r.status_code != 200:
+                last_err = f"{ep}: HTTP {r.status_code}"
                 continue
+            data = r.json()
+            link = data.get("url") or data.get("audio")
+            if not link:
+                last_err = f"{ep}: нет ссылки"
+                continue
+            filepath = os.path.join(outdir, f"cobalt_{random.randint(1000, 9999)}.mp4")
+            total = 0
+            async with client.stream("GET", link) as resp:
+                resp.raise_for_status()
+                with open(filepath, "wb") as f:
+                    async for chunk in resp.aiter_bytes(65536):
+                        f.write(chunk)
+                        total += len(chunk)
+                        if total > DOWNLOAD_MAX_MB * 1024 * 1024:
+                            raise RuntimeError("Файл превышает допустимый размер")
+            return filepath, "Видео"
+        except Exception as e:
+            last_err = f"{ep}: {e}"
+            continue
     raise RuntimeError(f"Cobalt: {last_err}")
 
 
 async def _tikwm_download(url: str, outdir: str) -> tuple[str, str]:
     api = "https://www.tikwm.com/api/"
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        r = await client.get(api, params={"url": url, "hd": 1})
-        r.raise_for_status()
-        data = r.json()
-        if data.get("code") != 0:
-            raise RuntimeError(data.get("msg", "tikwm error"))
-        info = data.get("data", {})
-        link = info.get("hdplay") or info.get("play")
-        if not link:
-            raise RuntimeError("Ссылка не найдена")
-        if not link.startswith("http"):
-            link = "https://www.tikwm.com" + link
-        filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp4")
-        async with client.stream("GET", link) as resp:
-            resp.raise_for_status()
-            with open(filepath, "wb") as f:
-                async for chunk in resp.aiter_bytes(65536):
-                    f.write(chunk)
-        return filepath, info.get("title", "TikTok") or "TikTok"
+    client = _get_http_client(follow_redirects=True)
+    r = await client.get(api, params={"url": url, "hd": 1})
+    r.raise_for_status()
+    data = r.json()
+    if data.get("code") != 0:
+        raise RuntimeError(data.get("msg", "tikwm error"))
+    info = data.get("data", {})
+    link = info.get("hdplay") or info.get("play")
+    if not link:
+        raise RuntimeError("Ссылка не найдена")
+    if not link.startswith("http"):
+        link = "https://www.tikwm.com" + link
+    filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp4")
+    async with client.stream("GET", link) as resp:
+        resp.raise_for_status()
+        with open(filepath, "wb") as f:
+            async for chunk in resp.aiter_bytes(65536):
+                f.write(chunk)
+    return filepath, info.get("title", "TikTok") or "TikTok"
 
 
 async def download_video(url: str, outdir: str) -> tuple[str, str]:
@@ -5954,7 +5983,7 @@ async def download_video(url: str, outdir: str) -> tuple[str, str]:
     if YTDLP_OK:
         try:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, _ytdlp_download, url, outdir)
+            return await loop.run_in_executor(_MEDIA_EXECUTOR, _ytdlp_download, url, outdir)
         except Exception as e:
             errors.append(f"yt-dlp: {str(e)[:100]}")
     try:
@@ -6146,25 +6175,25 @@ def _ytdlp_audio(url: str, outdir: str) -> tuple[str, str]:
 
 
 async def _tikwm_audio(url: str, outdir: str) -> tuple[str, str]:
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        r = await client.get("https://www.tikwm.com/api/", params={"url": url})
-        r.raise_for_status()
-        data = r.json()
-        if data.get("code") != 0:
-            raise RuntimeError(data.get("msg", "tikwm error"))
-        info = data.get("data", {})
-        link = info.get("music")
-        if not link:
-            raise RuntimeError("Звук не найден")
-        if not link.startswith("http"):
-            link = "https://www.tikwm.com" + link
-        filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp3")
-        async with client.stream("GET", link) as resp:
-            resp.raise_for_status()
-            with open(filepath, "wb") as f:
-                async for chunk in resp.aiter_bytes(65536):
-                    f.write(chunk)
-        return filepath, (info.get("music_info") or {}).get("title") or info.get("title") or "TikTok"
+    client = _get_http_client(follow_redirects=True)
+    r = await client.get("https://www.tikwm.com/api/", params={"url": url})
+    r.raise_for_status()
+    data = r.json()
+    if data.get("code") != 0:
+        raise RuntimeError(data.get("msg", "tikwm error"))
+    info = data.get("data", {})
+    link = info.get("music")
+    if not link:
+        raise RuntimeError("Звук не найден")
+    if not link.startswith("http"):
+        link = "https://www.tikwm.com" + link
+    filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp3")
+    async with client.stream("GET", link) as resp:
+        resp.raise_for_status()
+        with open(filepath, "wb") as f:
+            async for chunk in resp.aiter_bytes(65536):
+                f.write(chunk)
+    return filepath, (info.get("music_info") or {}).get("title") or info.get("title") or "TikTok"
 
 
 async def download_audio(url: str, outdir: str) -> tuple[str, str]:
@@ -6172,7 +6201,7 @@ async def download_audio(url: str, outdir: str) -> tuple[str, str]:
     if YTDLP_OK:
         try:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, _ytdlp_audio, url, outdir)
+            return await loop.run_in_executor(_MEDIA_EXECUTOR, _ytdlp_audio, url, outdir)
         except Exception as e:
             errors.append(f"yt-dlp: {str(e)[:100]}")
     if "tiktok.com" in url:
@@ -6443,7 +6472,7 @@ async def business_music(message: Message, bot: Bot):
             return
     await edit(f"🔎 <i>Ищу «{esc(query)}» на SoundCloud…</i>")
     try:
-        items = await asyncio.get_running_loop().run_in_executor(None, _music_search, query)
+        items = await asyncio.get_running_loop().run_in_executor(_MEDIA_EXECUTOR, _music_search, query)
     except Exception as e:
         log.warning("music search: %s", e)
         items = []
@@ -6727,7 +6756,7 @@ async def cb_pub(call: CallbackQuery, bot: Bot):
         if pend["is_photo"]:
             pub_stage = "photo_process"
             stage_started = time.perf_counter()
-            data = await asyncio.to_thread(_story_photo_bytes, src)
+            data = await run_media_blocking(_story_photo_bytes, src)
             log.info("pub timing owner=%s stage=photo_process seconds=%.2f output_bytes=%s",
                      pend["owner"], time.perf_counter() - stage_started, len(data))
             content = InputStoryContentPhoto(photo=BufferedInputFile(data, "story.jpg"))
@@ -7214,11 +7243,12 @@ async def transcribe_audio(data: bytes, filename: str, language: str = "ru") -> 
     key = os.getenv("GROQ_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Не задан GROQ_API_KEY")
-    async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post(
+    client = _get_http_client()
+    r = await client.post(
             "https://api.groq.com/openai/v1/audio/transcriptions",
             headers={"Authorization": f"Bearer {key}"},
             files={"file": (filename, data)},
+            timeout=90,
             # Язык задаём явно: без него Whisper иногда переводит русскую речь на английский
             data={"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0",
                   "language": language,
@@ -7438,7 +7468,7 @@ async def business_sticker(message: Message, bot: Bot):
     try:
         buf = BytesIO()
         await bot.download(fid, destination=buf)
-        webp = await asyncio.to_thread(_make_sticker_webp, buf.getvalue())
+        webp = await run_media_blocking(_make_sticker_webp, buf.getvalue())
         await bot.send_sticker(
             chat_id=chat_id,
             sticker=BufferedInputFile(webp, filename="sticker.webp"),
@@ -7560,7 +7590,7 @@ async def business_shakal(message: Message, bot: Bot):
     try:
         buf = BytesIO()
         await bot.download(fid, destination=buf)
-        data = await asyncio.to_thread(_shakal_jpeg, buf.getvalue())
+        data = await run_media_blocking(_shakal_jpeg, buf.getvalue())
         await bot.send_photo(chat_id=chat_id, photo=BufferedInputFile(data, filename="shakal.jpg"),
                              business_connection_id=bc)
         await drop_cmd()
@@ -10503,6 +10533,7 @@ async def main():
         ])
     finally:
         try:
+            await _close_http_clients()
             await bot_ref.session.close()
         finally:
             if db_client is not None:
