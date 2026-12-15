@@ -270,7 +270,6 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
                     if not retryable_busy or busy_retries >= 2:
                         raise
                     busy_retries += 1
-                    import time
                     time.sleep(0.15 * busy_retries)
 
     loop = asyncio.get_running_loop()
