@@ -146,6 +146,22 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("bobmod")
 router = Router()
 
+# Reuse HTTP connection pools across requests instead of paying a fresh TCP/TLS handshake.
+_HTTP_CLIENTS = {}
+
+def _get_http_client(*, follow_redirects=False):
+    client = _HTTP_CLIENTS.get(follow_redirects)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=60, follow_redirects=follow_redirects)
+        _HTTP_CLIENTS[follow_redirects] = client
+    return client
+
+async def _close_http_clients():
+    clients = list(_HTTP_CLIENTS.values())
+    _HTTP_CLIENTS.clear()
+    if clients:
+        await asyncio.gather(*(client.aclose() for client in clients), return_exceptions=True)
+
 # ---------------- State ----------------
 guess_games = {}
 roulette_games = {}
@@ -658,8 +674,8 @@ async def ask_ai(prompt: str, user_id: int = None, system_prompt: str = None) ->
             try:
                 if p["name"] == "mistral":
                     await asyncio.sleep(1.1)
-                async with httpx.AsyncClient(timeout=60) as client:
-                    r = await client.post(
+                client = _get_http_client()
+                r = await client.post(
                         p["url"],
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                         json={
@@ -5910,8 +5926,8 @@ async def _cobalt_download(url: str, outdir: str) -> tuple[str, str]:
     ]
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
     last_err = None
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        for ep in endpoints:
+    client = _get_http_client(follow_redirects=True)
+    for ep in endpoints:
             try:
                 r = await client.post(ep, headers=headers, json={"url": url})
                 if r.status_code != 200:
@@ -5941,8 +5957,8 @@ async def _cobalt_download(url: str, outdir: str) -> tuple[str, str]:
 
 async def _tikwm_download(url: str, outdir: str) -> tuple[str, str]:
     api = "https://www.tikwm.com/api/"
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        r = await client.get(api, params={"url": url, "hd": 1})
+    client = _get_http_client(follow_redirects=True)
+    r = await client.get(api, params={"url": url, "hd": 1})
         r.raise_for_status()
         data = r.json()
         if data.get("code") != 0:
@@ -7227,8 +7243,8 @@ async def transcribe_audio(data: bytes, filename: str, language: str = "ru") -> 
     key = os.getenv("GROQ_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Не задан GROQ_API_KEY")
-    async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post(
+    client = _get_http_client()
+    r = await client.post(
             "https://api.groq.com/openai/v1/audio/transcriptions",
             headers={"Authorization": f"Bearer {key}"},
             files={"file": (filename, data)},
@@ -10516,6 +10532,7 @@ async def main():
         ])
     finally:
         try:
+            await _close_http_clients()
             await bot_ref.session.close()
         finally:
             if db_client is not None:
