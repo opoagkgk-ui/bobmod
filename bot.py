@@ -187,7 +187,10 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
     """Run libsql off the event loop and recover from expired Turso HTTP streams."""
     def _run():
         global db_client
+        lock_started = time.perf_counter()
         with _db_lock:
+            lock_wait = time.perf_counter() - lock_started
+            query_started = time.perf_counter()
             if db_client is None:
                 db_client = _new_turso_connection()
 
@@ -202,6 +205,10 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
                     # при простое/переподключении (из-за этого возвращались спины).
                     if not sql.lstrip()[:7].lower().startswith(("select", "pragma", "explain")):
                         db_client.commit()
+                    query_elapsed = time.perf_counter() - query_started
+                    if lock_wait >= 0.2 or query_elapsed >= 0.5:
+                        log.warning("DB slow lock_wait=%.3fs query=%.3fs sql=%s",
+                                    lock_wait, query_elapsed, " ".join(sql.split())[:120])
                     return SimpleNamespace(rows=rows)
                 except Exception as exc:
                     try:
@@ -5015,14 +5022,7 @@ async def business_strike(message: Message, bot: Bot):
     owner_uid = await _check_owner_command(message)
     if not owner_uid or not message.from_user or message.from_user.id != owner_uid:
         return
-    # Сохранение истории чата не должно задерживать интерактивную .pub-команду.
-    async def _save_pub_message_background():
-        try:
-            await save_business_message(message, owner_uid)
-        except Exception:
-            log.exception("pub: background message save failed (owner=%s)", owner_uid)
-
-    asyncio.create_task(_save_pub_message_background())
+    await save_business_message(message, owner_uid)
 
     bc = message.business_connection_id
     chat_id = message.chat.id
@@ -6589,7 +6589,14 @@ async def business_pub(message: Message, bot: Bot):
         return
     if await is_banned(owner_uid):
         return
-    await save_business_message(message, owner_uid)
+    # Сохранение истории чата не должно задерживать интерактивную .pub-команду.
+    async def _save_pub_message_background():
+        try:
+            await save_business_message(message, owner_uid)
+        except Exception:
+            log.exception("pub: background message save failed (owner=%s)", owner_uid)
+
+    asyncio.create_task(_save_pub_message_background())
 
     bc = message.business_connection_id
     chat_id = message.chat.id
@@ -6755,7 +6762,7 @@ async def cb_pub(call: CallbackQuery, bot: Bot):
     except Exception as e:
         pend["busy"] = False
         err = str(e)
-        log.error("pub failed: %s", err)
+        log.error("pub failed stage=%s elapsed=%.2fs: %s", pub_stage, time.perf_counter() - pub_started, err)
         if "right" in err.lower() or "STORIES" in err.upper() or "forbidden" in err.lower():
             await say("⚠️ У бота нет права на истории.\n"
                       "Настройки → Telegram для бизнеса → Чат-боты → BobMod → "
