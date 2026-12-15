@@ -187,7 +187,10 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
     """Run libsql off the event loop and recover from expired Turso HTTP streams."""
     def _run():
         global db_client
+        lock_started = time.perf_counter()
         with _db_lock:
+            lock_wait = time.perf_counter() - lock_started
+            query_started = time.perf_counter()
             if db_client is None:
                 db_client = _new_turso_connection()
 
@@ -202,6 +205,10 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
                     # при простое/переподключении (из-за этого возвращались спины).
                     if not sql.lstrip()[:7].lower().startswith(("select", "pragma", "explain")):
                         db_client.commit()
+                    query_elapsed = time.perf_counter() - query_started
+                    if lock_wait >= 0.2 or query_elapsed >= 0.5:
+                        log.warning("DB slow lock_wait=%.3fs query=%.3fs sql=%s",
+                                    lock_wait, query_elapsed, " ".join(sql.split())[:120])
                     return SimpleNamespace(rows=rows)
                 except Exception as exc:
                     try:
@@ -6582,7 +6589,14 @@ async def business_pub(message: Message, bot: Bot):
         return
     if await is_banned(owner_uid):
         return
-    await save_business_message(message, owner_uid)
+    # Сохранение истории чата не должно задерживать интерактивную .pub-команду.
+    async def _save_pub_message_background():
+        try:
+            await save_business_message(message, owner_uid)
+        except Exception:
+            log.exception("pub: background message save failed (owner=%s)", owner_uid)
+
+    asyncio.create_task(_save_pub_message_background())
 
     bc = message.business_connection_id
     chat_id = message.chat.id
@@ -6699,31 +6713,56 @@ async def cb_pub(call: CallbackQuery, bot: Bot):
     await say("📸 <i>Готовлю…</i>")
     from aiogram.types import InputStoryContentPhoto, InputStoryContentVideo
     tmpdir = tempfile.mkdtemp(prefix="pub_")
+    pub_started = time.perf_counter()
+    pub_stage = "download"
     try:
         if not pend["is_photo"] and not shutil.which("ffmpeg"):
             raise RuntimeError("ffmpeg не установлен")
         src = os.path.join(tmpdir, "in")
+        stage_started = time.perf_counter()
         await bot.download(pend["file_id"], destination=src)
+        log.info("pub timing owner=%s stage=download seconds=%.2f bytes=%s",
+                 pend["owner"], time.perf_counter() - stage_started,
+                 os.path.getsize(src) if os.path.exists(src) else 0)
         if pend["is_photo"]:
+            pub_stage = "photo_process"
+            stage_started = time.perf_counter()
             data = await asyncio.to_thread(_story_photo_bytes, src)
+            log.info("pub timing owner=%s stage=photo_process seconds=%.2f output_bytes=%s",
+                     pend["owner"], time.perf_counter() - stage_started, len(data))
             content = InputStoryContentPhoto(photo=BufferedInputFile(data, "story.jpg"))
         else:
+            pub_stage = "video_encode"
+            stage_started = time.perf_counter()
             dst = os.path.join(tmpdir, "story.mp4")
             await _story_video_file(src, dst)
+            log.info("pub timing owner=%s stage=video_encode seconds=%.2f output_bytes=%s",
+                     pend["owner"], time.perf_counter() - stage_started,
+                     os.path.getsize(dst) if os.path.exists(dst) else 0)
             content = InputStoryContentVideo(video=FSInputFile(dst))
+        pub_stage = "telegram_post"
+        stage_started = time.perf_counter()
         kwargs = {"post_to_chat_page": True} if to_profile else {}
         await bot.post_story(business_connection_id=bc, content=content, active_period=pend["period"],
                              caption=pend["caption"], **kwargs)
+        log.info("pub timing owner=%s stage=telegram_post seconds=%.2f total_before_post=%.2f",
+                 pend["owner"], time.perf_counter() - stage_started,
+                 time.perf_counter() - pub_started)
         pub_pending.pop(token, None)
         hours = pend["period"] // 3600
         await say(f"✅ Публикация добавлена в профиль, активна <b>{hours} ч</b>" if to_profile
                   else f"✅ История опубликована на <b>{hours} ч</b>")
-        await asyncio.sleep(3)
-        await drop()
+        # Не удерживаем callback-handler на косметической паузе после успешной публикации.
+        async def _delayed_pub_prompt_cleanup():
+            await asyncio.sleep(3)
+            await drop()
+        asyncio.create_task(_delayed_pub_prompt_cleanup())
+        log.info("pub timing owner=%s stage=complete total=%.2f",
+                 pend["owner"], time.perf_counter() - pub_started)
     except Exception as e:
         pend["busy"] = False
         err = str(e)
-        log.error("pub failed: %s", err)
+        log.error("pub failed stage=%s elapsed=%.2fs: %s", pub_stage, time.perf_counter() - pub_started, err)
         if "right" in err.lower() or "STORIES" in err.upper() or "forbidden" in err.lower():
             await say("⚠️ У бота нет права на истории.\n"
                       "Настройки → Telegram для бизнеса → Чат-боты → BobMod → "
