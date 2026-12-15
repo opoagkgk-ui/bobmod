@@ -6,6 +6,7 @@ import os
 import random
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import re
 from aiogram.exceptions import TelegramRetryAfter
@@ -160,6 +161,11 @@ bot_ref: Bot = None
 db_client = None
 _db_lock = threading.RLock()
 
+# Keep blocking database and media workloads off asyncio's shared default executor.
+# The DB connection is intentionally single-threaded; media jobs use a small bounded pool.
+_DB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bobmod-db")
+_MEDIA_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="bobmod-media")
+
 
 # ---------------- Turso DB ----------------
 def _new_turso_connection():
@@ -250,7 +256,14 @@ async def _db_execute_raw(sql: str, args: tuple = ()):
                     import time
                     time.sleep(0.15 * busy_retries)
 
-    return await asyncio.to_thread(_run)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_DB_EXECUTOR, _run)
+
+
+async def run_media_blocking(func, *args):
+    """Run blocking media/yt-dlp work in a bounded pool isolated from DB and bot I/O."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_MEDIA_EXECUTOR, func, *args)
 
 
 async def db_execute(sql: str, args: tuple = ()):
@@ -5954,7 +5967,7 @@ async def download_video(url: str, outdir: str) -> tuple[str, str]:
     if YTDLP_OK:
         try:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, _ytdlp_download, url, outdir)
+            return await loop.run_in_executor(_MEDIA_EXECUTOR, _ytdlp_download, url, outdir)
         except Exception as e:
             errors.append(f"yt-dlp: {str(e)[:100]}")
     try:
@@ -6172,7 +6185,7 @@ async def download_audio(url: str, outdir: str) -> tuple[str, str]:
     if YTDLP_OK:
         try:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, _ytdlp_audio, url, outdir)
+            return await loop.run_in_executor(_MEDIA_EXECUTOR, _ytdlp_audio, url, outdir)
         except Exception as e:
             errors.append(f"yt-dlp: {str(e)[:100]}")
     if "tiktok.com" in url:
@@ -6443,7 +6456,7 @@ async def business_music(message: Message, bot: Bot):
             return
     await edit(f"🔎 <i>Ищу «{esc(query)}» на SoundCloud…</i>")
     try:
-        items = await asyncio.get_running_loop().run_in_executor(None, _music_search, query)
+        items = await asyncio.get_running_loop().run_in_executor(_MEDIA_EXECUTOR, _music_search, query)
     except Exception as e:
         log.warning("music search: %s", e)
         items = []
@@ -6727,7 +6740,7 @@ async def cb_pub(call: CallbackQuery, bot: Bot):
         if pend["is_photo"]:
             pub_stage = "photo_process"
             stage_started = time.perf_counter()
-            data = await asyncio.to_thread(_story_photo_bytes, src)
+            data = await run_media_blocking(_story_photo_bytes, src)
             log.info("pub timing owner=%s stage=photo_process seconds=%.2f output_bytes=%s",
                      pend["owner"], time.perf_counter() - stage_started, len(data))
             content = InputStoryContentPhoto(photo=BufferedInputFile(data, "story.jpg"))
@@ -7438,7 +7451,7 @@ async def business_sticker(message: Message, bot: Bot):
     try:
         buf = BytesIO()
         await bot.download(fid, destination=buf)
-        webp = await asyncio.to_thread(_make_sticker_webp, buf.getvalue())
+        webp = await run_media_blocking(_make_sticker_webp, buf.getvalue())
         await bot.send_sticker(
             chat_id=chat_id,
             sticker=BufferedInputFile(webp, filename="sticker.webp"),
@@ -7560,7 +7573,7 @@ async def business_shakal(message: Message, bot: Bot):
     try:
         buf = BytesIO()
         await bot.download(fid, destination=buf)
-        data = await asyncio.to_thread(_shakal_jpeg, buf.getvalue())
+        data = await run_media_blocking(_shakal_jpeg, buf.getvalue())
         await bot.send_photo(chat_id=chat_id, photo=BufferedInputFile(data, filename="shakal.jpg"),
                              business_connection_id=bc)
         await drop_cmd()
