@@ -7248,6 +7248,7 @@ async def transcribe_audio(data: bytes, filename: str, language: str = "ru") -> 
             "https://api.groq.com/openai/v1/audio/transcriptions",
             headers={"Authorization": f"Bearer {key}"},
             files={"file": (filename, data)},
+            timeout=90,
             # Язык задаём явно: без него Whisper иногда переводит русскую речь на английский
             data={"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0",
                   "language": language,
