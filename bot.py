@@ -6177,23 +6177,23 @@ def _ytdlp_audio(url: str, outdir: str) -> tuple[str, str]:
 async def _tikwm_audio(url: str, outdir: str) -> tuple[str, str]:
     client = _get_http_client(follow_redirects=True)
     r = await client.get("https://www.tikwm.com/api/", params={"url": url})
-        r.raise_for_status()
-        data = r.json()
-        if data.get("code") != 0:
-            raise RuntimeError(data.get("msg", "tikwm error"))
-        info = data.get("data", {})
-        link = info.get("music")
-        if not link:
-            raise RuntimeError("Звук не найден")
-        if not link.startswith("http"):
-            link = "https://www.tikwm.com" + link
-        filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp3")
-        async with client.stream("GET", link) as resp:
-            resp.raise_for_status()
-            with open(filepath, "wb") as f:
-                async for chunk in resp.aiter_bytes(65536):
-                    f.write(chunk)
-        return filepath, (info.get("music_info") or {}).get("title") or info.get("title") or "TikTok"
+    r.raise_for_status()
+    data = r.json()
+    if data.get("code") != 0:
+        raise RuntimeError(data.get("msg", "tikwm error"))
+    info = data.get("data", {})
+    link = info.get("music")
+    if not link:
+        raise RuntimeError("Звук не найден")
+    if not link.startswith("http"):
+        link = "https://www.tikwm.com" + link
+    filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp3")
+    async with client.stream("GET", link) as resp:
+        resp.raise_for_status()
+        with open(filepath, "wb") as f:
+            async for chunk in resp.aiter_bytes(65536):
+                f.write(chunk)
+    return filepath, (info.get("music_info") or {}).get("title") or info.get("title") or "TikTok"
 
 
 async def download_audio(url: str, outdir: str) -> tuple[str, str]:
