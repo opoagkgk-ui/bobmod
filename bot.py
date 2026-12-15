@@ -5928,30 +5928,30 @@ async def _cobalt_download(url: str, outdir: str) -> tuple[str, str]:
     last_err = None
     client = _get_http_client(follow_redirects=True)
     for ep in endpoints:
-            try:
-                r = await client.post(ep, headers=headers, json={"url": url})
-                if r.status_code != 200:
-                    last_err = f"{ep}: HTTP {r.status_code}"
-                    continue
-                data = r.json()
-                link = data.get("url") or data.get("audio")
-                if not link:
-                    last_err = f"{ep}: нет ссылки"
-                    continue
-                filepath = os.path.join(outdir, f"cobalt_{random.randint(1000, 9999)}.mp4")
-                total = 0
-                async with client.stream("GET", link) as resp:
-                    resp.raise_for_status()
-                    with open(filepath, "wb") as f:
-                        async for chunk in resp.aiter_bytes(65536):
-                            f.write(chunk)
-                            total += len(chunk)
-                            if total > DOWNLOAD_MAX_MB * 1024 * 1024:
-                                raise RuntimeError("Файл превышает допустимый размер")
-                return filepath, "Видео"
-            except Exception as e:
-                last_err = f"{ep}: {e}"
+        try:
+            r = await client.post(ep, headers=headers, json={"url": url})
+            if r.status_code != 200:
+                last_err = f"{ep}: HTTP {r.status_code}"
                 continue
+            data = r.json()
+            link = data.get("url") or data.get("audio")
+            if not link:
+                last_err = f"{ep}: нет ссылки"
+                continue
+            filepath = os.path.join(outdir, f"cobalt_{random.randint(1000, 9999)}.mp4")
+            total = 0
+            async with client.stream("GET", link) as resp:
+                resp.raise_for_status()
+                with open(filepath, "wb") as f:
+                    async for chunk in resp.aiter_bytes(65536):
+                        f.write(chunk)
+                        total += len(chunk)
+                        if total > DOWNLOAD_MAX_MB * 1024 * 1024:
+                            raise RuntimeError("Файл превышает допустимый размер")
+            return filepath, "Видео"
+        except Exception as e:
+            last_err = f"{ep}: {e}"
+            continue
     raise RuntimeError(f"Cobalt: {last_err}")
 
 
@@ -5959,23 +5959,23 @@ async def _tikwm_download(url: str, outdir: str) -> tuple[str, str]:
     api = "https://www.tikwm.com/api/"
     client = _get_http_client(follow_redirects=True)
     r = await client.get(api, params={"url": url, "hd": 1})
-        r.raise_for_status()
-        data = r.json()
-        if data.get("code") != 0:
-            raise RuntimeError(data.get("msg", "tikwm error"))
-        info = data.get("data", {})
-        link = info.get("hdplay") or info.get("play")
-        if not link:
-            raise RuntimeError("Ссылка не найдена")
-        if not link.startswith("http"):
-            link = "https://www.tikwm.com" + link
-        filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp4")
-        async with client.stream("GET", link) as resp:
-            resp.raise_for_status()
-            with open(filepath, "wb") as f:
-                async for chunk in resp.aiter_bytes(65536):
-                    f.write(chunk)
-        return filepath, info.get("title", "TikTok") or "TikTok"
+    r.raise_for_status()
+    data = r.json()
+    if data.get("code") != 0:
+        raise RuntimeError(data.get("msg", "tikwm error"))
+    info = data.get("data", {})
+    link = info.get("hdplay") or info.get("play")
+    if not link:
+        raise RuntimeError("Ссылка не найдена")
+    if not link.startswith("http"):
+        link = "https://www.tikwm.com" + link
+    filepath = os.path.join(outdir, f"tt_{random.randint(1000, 9999)}.mp4")
+    async with client.stream("GET", link) as resp:
+        resp.raise_for_status()
+        with open(filepath, "wb") as f:
+            async for chunk in resp.aiter_bytes(65536):
+                f.write(chunk)
+    return filepath, info.get("title", "TikTok") or "TikTok"
 
 
 async def download_video(url: str, outdir: str) -> tuple[str, str]:
