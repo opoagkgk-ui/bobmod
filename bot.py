@@ -359,6 +359,10 @@ async def init_db():
             message_count INTEGER DEFAULT 0, user_id INTEGER,
             user_name TEXT, username TEXT
         )""",
+        """CREATE TABLE IF NOT EXISTS birthday_greetings (
+            chat_id INTEGER NOT NULL, year INTEGER NOT NULL, sent_at TEXT NOT NULL,
+            PRIMARY KEY(chat_id, year)
+        )""",
         """CREATE TABLE IF NOT EXISTS notes (
             chat_id INTEGER PRIMARY KEY, note TEXT, updated_at TEXT
         )""",
@@ -997,8 +1001,7 @@ async def cmd_comp(message: Message):
         f"🎁 <b>Компенсация Premium</b>\n"
         f"Получателей в базе: <b>{total}</b>\n\n"
         "Выбери, на сколько дней продлить Premium каждому пользователю. "
-        "Действующие подписки будут продлены от текущей даты окончания.",
-        reply_markup=comp_days_keyboard()
+        "Действующие подписки будут продлены от текущей даты окончания.",        reply_markup=comp_days_keyboard()
     )
 
 
@@ -1997,8 +2000,7 @@ async def cb_ai_menu_settings(call: CallbackQuery):
     text = (
         "<tg-emoji emoji-id='5445223416917422632'>🤖</tg-emoji> <b>Настройка ИИ</b>\n─────────────\n"
         f"Текущий режим: <b>{mode_names.get(mode, 'Стандартный')}</b>\n\n"
-        f"<b>Что видит ИИ сейчас:</b>\n<i>{esc(preview_short)}</i>"
-    )
+        f"<b>Что видит ИИ сейчас:</b>\n<i>{esc(preview_short)}</i>"    )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✏️ Свой промпт", callback_data="ai:custom")],
         [InlineKeyboardButton(text="🧩 Конструктор", callback_data="ai:constructor")],
@@ -2997,8 +2999,7 @@ async def media_admin_input(message: Message):
             await message.answer(f"⚠️ {esc(str(e))}")
             flow["step"] = "promo"
             return
-        await db_execute_strict(
-            "UPDATE media SET status='approved', promo_code=?, ref_name=?, approved_at=?, tier='bronze' WHERE user_id=?",
+        await db_execute_strict(            "UPDATE media SET status='approved', promo_code=?, ref_name=?, approved_at=?, tier='bronze' WHERE user_id=?",
             (flow["promo"], name, utcnow().isoformat(), target))
         media_admin.pop(owner_id, None)
         link = f"https://t.me/{BOT_USERNAME}?start={name}"
@@ -3999,7 +4000,6 @@ def ag_back_kb():
         [InlineKeyboardButton(text="⬅️ Игры", callback_data="ag:menu")]
     ])
 
-
 def ag_menu_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🧠 Викторина", callback_data="ag:qz")],
@@ -4997,8 +4997,7 @@ async def strike_due_reminders(now_utc):
     today = now_msk.date()
     t = today.isoformat()
     rows = await db_fetchall(
-        "SELECT owner_id, peer_id FROM strikes WHERE state='live' "
-        "AND (reminded_day IS NULL OR reminded_day != ?)", (t,)
+        "SELECT owner_id, peer_id FROM strikes WHERE state='live' "        "AND (reminded_day IS NULL OR reminded_day != ?)", (t,)
     )
     out = []
     async with STRIKE_LOCK:
@@ -5997,8 +5996,7 @@ async def _tikwm_download(url: str, outdir: str) -> tuple[str, str]:
     async with client.stream("GET", link) as resp:
         resp.raise_for_status()
         with open(filepath, "wb") as f:
-            async for chunk in resp.aiter_bytes(65536):
-                f.write(chunk)
+            async for chunk in resp.aiter_bytes(65536):                f.write(chunk)
     return filepath, info.get("title", "TikTok") or "TikTok"
 
 
@@ -6999,7 +6997,6 @@ async def business_fx(message: Message, bot: Bot):
 # ---------- .circle (видео → кружок) ----------
 CIRCLE_MAX_MB = 20   # Bot API не отдаёт боту файлы больше 20 МБ
 
-
 @router.business_message(F.text.regexp(r"^\.circle\s*$"))
 async def business_circle(message: Message, bot: Bot):
     owner_uid = await _check_owner_command(message)
@@ -7997,8 +7994,7 @@ async def business_commands(message: Message, bot: Bot):
             else:
                 full_note = (arg + " " + arg2).strip() if arg2 else arg
                 await set_note(chat_id, full_note)
-                await edit(f"<tg-emoji emoji-id='5447635509205559163'>📝</tg-emoji> Заметка сохранена: {esc(full_note)}")
-        elif cmd.startswith(".mute"):
+                await edit(f"<tg-emoji emoji-id='5447635509205559163'>📝</tg-emoji> Заметка сохранена: {esc(full_note)}")        elif cmd.startswith(".mute"):
             tokens = (arg + " " + arg2).split()
             seconds = 60
             target = None
@@ -8399,6 +8395,54 @@ async def wordle_guess(message: Message):
         await wordle_edit(game, wordle_board(game))
 
 
+# ---------- Поздравления с днём рождения ----------
+async def maybe_send_birthday_greeting(message: Message, owner_uid: int, bot: Bot):
+    """Поздравляет клиента один раз в год, если Telegram показывает его дату рождения."""
+    if message.chat.type != "private" or not message.business_connection_id:
+        return
+    try:
+        chat = await bot.get_chat(message.chat.id)
+        birthday = getattr(chat, "birthdate", None)
+        day = getattr(birthday, "day", None)
+        month = getattr(birthday, "month", None)
+        if not day or not month:
+            return
+
+        settings = await get_settings(owner_uid)
+        today = local_now(settings.get("timezone") or "UTC")
+        if (today.day, today.month) != (int(day), int(month)):
+            return
+
+        claimed = await db_execute_strict(
+            """INSERT OR IGNORE INTO birthday_greetings(chat_id, year, sent_at)
+               VALUES(?, ?, ?) RETURNING chat_id""",
+            (message.chat.id, today.year, utcnow().isoformat())
+        )
+        if not claimed.rows:
+            return
+
+        first_name = esc(getattr(chat, "first_name", None) or "друг")
+        greeting = (
+            f"🎉 <b>С днём рождения, {first_name}!</b>\n\n"
+            "Желаем крепкого здоровья, счастья, вдохновения и исполнения самых заветных желаний. "
+            "Пусть каждый день приносит радость, приятные встречи и хорошие новости! 💐"
+        )
+        try:
+            await bot.send_message(
+                chat_id=message.chat.id,
+                text=greeting,
+                business_connection_id=message.business_connection_id
+            )
+        except Exception:
+            await db_execute_strict(
+                "DELETE FROM birthday_greetings WHERE chat_id=? AND year=?",
+                (message.chat.id, today.year)
+            )
+            raise
+    except Exception:
+        log.exception("birthday greeting failed for chat %s", message.chat.id)
+
+
 # ---------- Общий обработчик бизнес-сообщений ----------
 @router.business_message()
 async def business_message_handler(message: Message, bot: Bot):
@@ -8411,6 +8455,9 @@ async def business_message_handler(message: Message, bot: Bot):
     sender = message.from_user
     if not sender:
         return
+
+    if sender.id != owner_uid:
+        await maybe_send_birthday_greeting(message, owner_uid, bot)
 
     # Owner-entered plugin commands are handled here; customer auto-replies run only after mute checks.
     if sender.id == owner_uid:
@@ -8997,8 +9044,7 @@ async def review_plugin_source(name, source):
         "Не создавай плагин и не генерируй DSL. Верни одной строкой только APPROVED "
         "или REJECTED: краткая причина."
     ))).strip()
-    # Некоторые модели ошибочно добавляют DSL-префикс к вердикту.
-    # Принимаем только конкретную известную обёртку и только явный APPROVED.
+    # Некоторые модели ошибочно добавляют DSL-префикс к вердикту.    # Принимаем только конкретную известную обёртку и только явный APPROVED.
     verdict = verdict.strip().strip("`").strip()
     verdict = re.sub(r"^\.review\s*=>\s*", "", verdict, count=1, flags=re.I)
     if not re.fullmatch(r"APPROVED(?:\s*[:—-]\s*[^\r\n]{1,200})?", verdict, flags=re.I):
@@ -9997,8 +10043,7 @@ async def winter_outer_middleware(handler, event, data):
         )
         if is_command:
             _count_activity(user.id)
-        spot = _spot_from_event(event)
-        if spot and winter_decor_active(user.id):
+        spot = _spot_from_event(event)        if spot and winter_decor_active(user.id):
             _winter_ctx.set({"uid": user.id, "spot": spot, "used": False})
     return await handler(event, data)
 
