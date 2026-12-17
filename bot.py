@@ -1596,12 +1596,147 @@ def admin_menu():
         [InlineKeyboardButton(text="🚫 Баны", callback_data="adm:bans")],
         [InlineKeyboardButton(text="🎟 Промокоды", callback_data="adm:promos")],
         [InlineKeyboardButton(text="🖼 Вкладки", callback_data="adm:tabs")],
+        [InlineKeyboardButton(text="🎨 Эмодзи /setemoji", callback_data="emj:page:0")],
         [InlineKeyboardButton(text="⚙️ Система", callback_data="adm:sys")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:main")],
     ])
 # ============================================================
 # PRIVATE HANDLERS
 # ============================================================
+
+
+# Owner-only custom emoji settings; persisted in Turso.
+_EMOJI_KEYS = ["🇷🇺","🇺🇦","🇧🇾","🇰🇿","🇬🇧","🇩🇪","🇫🇮","🇹🇷","🇦🇪","🇮🇳","🇨🇳","🇯🇵","🇺🇸","🎭","📏","🗣","🌐","😊","🎯","💎","🧩","✖️","✅","⬅️","🎁","📨","📭","⚠️","⛔","⏳","❎","❌","📄","🏁","👥","💾","👤","📢","🔒","🎉","❄️","☃️","🏠","🎰","⚙️","🤖","🎮","🖱","📣","📖","🆘","📊","🚫","🎟","🖼","🆓","⏱","📦","👑","🏆","⬆️","🔄","🦆","🎙","🔐","💬","✏️","🌙","🕒","📥","🔗","🌍","🕐","💰","📤","🥇","🥈","🥉","4️⃣","5️⃣","⭐","💸","🏅","📈","🛒","🎬","📝","😔","📍","🏦","📱","⏰","↩️","🔴","1️⃣","2️⃣","ℹ️","🧹","🔥","👍","👎","❤️","💩","🆔","🧠","💡","🔤","🛑","🏳️","➡️","🙂","⌛","🗑","👆","😴","🥰","✈️","🥶","😢","⬜","🔇","🔍","📛","📅","➕","➖","🔓","🎵","☁️","🔎","😕","📸","📌","❤","✨","💥","⭕","🔳","🔊","🎞","🏓","🔫","🪨","✂️","🎲","⬇️","💘","🤔","😉","🤝","🤍","🧡","💛","💚","💙","💜","💖","💌","🟩","🟨","✍️","⬛","👇","💐","📎","😮‍💨","⏸","🔵","🟡","🟣","🔔","🎀","☃","🎄","⛄","🎅","▫️","🙃","🧪","🕵️","⏭","📷"]
+_emoji_overrides = {}
+_emoji_pending = {}
+_EMOJI_PAGE_SIZE = 30
+
+
+async def load_emoji_overrides():
+    try:
+        await db_execute_strict("CREATE TABLE IF NOT EXISTS ui_custom_emoji (emoji TEXT PRIMARY KEY, custom_emoji_id TEXT NOT NULL)")
+        rows = await _db_fetchall_strict("SELECT emoji, custom_emoji_id FROM ui_custom_emoji")
+        _emoji_overrides.update((str(k), str(v)) for k, v in rows if k in _EMOJI_KEYS and str(v).isdigit())
+    except Exception:
+        log.exception("Custom emoji load failed")
+
+
+def emoji_panel(page=0):
+    pages = (len(_EMOJI_KEYS) + _EMOJI_PAGE_SIZE - 1) // _EMOJI_PAGE_SIZE
+    page = max(0, min(page, pages - 1))
+    start = page * _EMOJI_PAGE_SIZE
+    items = list(enumerate(_EMOJI_KEYS[start:start + _EMOJI_PAGE_SIZE], start))
+    rows = []
+    for pos in range(0, len(items), 5):
+        rows.append([InlineKeyboardButton(text=e + (" ✓" if e in _emoji_overrides else ""),
+                    callback_data=f"emj:pick:{i}") for i, e in items[pos:pos + 5]])
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton(text="‹", callback_data=f"emj:page:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="emj:noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text="›", callback_data=f"emj:page:{page + 1}"))
+    rows.extend([nav, [InlineKeyboardButton(text="Сбросить все", callback_data="emj:reset_all")],
+                 [InlineKeyboardButton(text="В админку", callback_data="adm:menu")]])
+    text = (f"<b>Эмодзи BobMod</b>\n\nНастроено: <b>{len(_emoji_overrides)}/{len(_EMOJI_KEYS)}</b>\n"
+            "Выбери эмодзи и пришли один премиум-эмодзи. ✓ — уже настроен.\n"
+            "Замены сохраняются после перезапуска.")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(Command("setemoji"), F.chat.type == "private")
+async def cmd_setemoji(message: Message):
+    if not message.from_user or message.from_user.id != owner_id:
+        return
+    _emoji_pending.pop(owner_id, None)
+    text, kb = emoji_panel()
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("emj:"))
+async def cb_setemoji(call: CallbackQuery):
+    if call.from_user.id != owner_id or not isinstance(call.message, Message) or call.message.chat.type != "private":
+        await call.answer()
+        return
+    parts = (call.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "noop":
+        await call.answer()
+        return
+    _emoji_pending.pop(owner_id, None)
+    if action == "reset_all":
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Подтвердить", callback_data="emj:confirm_reset")],
+            [InlineKeyboardButton(text="Отмена", callback_data="emj:page:0")]])
+        text = "Удалить все сохранённые замены?"
+    elif action == "confirm_reset":
+        try:
+            await db_execute_strict("DELETE FROM ui_custom_emoji")
+            _emoji_overrides.clear()
+        except Exception:
+            await call.answer("Ошибка базы данных", show_alert=True)
+            return
+        text, kb = emoji_panel()
+    elif action == "page":
+        text, kb = emoji_panel(int(parts[2]) if len(parts) == 3 and parts[2].isdigit() else 0)
+    elif action in ("pick", "reset") and len(parts) == 3 and parts[2].isdigit():
+        i = int(parts[2])
+        if not 0 <= i < len(_EMOJI_KEYS):
+            await call.answer("Эмодзи не найден")
+            return
+        e = _EMOJI_KEYS[i]
+        page = i // _EMOJI_PAGE_SIZE
+        if action == "reset":
+            try:
+                await db_execute_strict("DELETE FROM ui_custom_emoji WHERE emoji=?", (e,))
+                _emoji_overrides.pop(e, None)
+            except Exception:
+                await call.answer("Ошибка базы данных", show_alert=True)
+                return
+            text, kb = emoji_panel(page)
+        else:
+            _emoji_pending[owner_id] = i
+            eid = _emoji_overrides.get(e)
+            preview = f"<tg-emoji emoji-id='{eid}'>{e}</tg-emoji>" if eid else e
+            text = f"<b>Замена {e}</b>\n\nСейчас: {preview}\nПришли один премиум-эмодзи или нажми /cancel."
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Сбросить замену", callback_data=f"emj:reset:{i}")],
+                [InlineKeyboardButton(text="Назад", callback_data=f"emj:page:{page}")]])
+    else:
+        await call.answer()
+        return
+    await call.answer()
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        await call.message.answer(text, reply_markup=kb)
+
+
+@router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
+                F.func(lambda m: m.from_user and m.from_user.id == owner_id and owner_id in _emoji_pending))
+async def emoji_input(message: Message):
+    i = _emoji_pending[owner_id]
+    entities = [e for e in message.entities or [] if e.type == "custom_emoji"]
+    if len(entities) != 1 or entities[0].offset != 0 or entities[0].length != len(message.text.encode("utf-16-le")) // 2:
+        await message.answer("Пришли ровно один премиум-эмодзи, без текста.")
+        return
+    eid = str(entities[0].custom_emoji_id or "")
+    if not eid.isdigit():
+        await message.answer("Не удалось прочитать ID эмодзи.")
+        return
+    key = _EMOJI_KEYS[i]
+    try:
+        await db_execute_strict("INSERT INTO ui_custom_emoji(emoji, custom_emoji_id) VALUES(?,?) "
+                                "ON CONFLICT(emoji) DO UPDATE SET custom_emoji_id=excluded.custom_emoji_id", (key, eid))
+    except Exception:
+        log.exception("Custom emoji save failed")
+        await message.answer("Ошибка базы данных. Попробуй ещё раз.")
+        return
+    _emoji_overrides[key] = eid
+    _emoji_pending.pop(owner_id, None)
+    text, kb = emoji_panel(i // _EMOJI_PAGE_SIZE)
+    await message.answer(f"Сохранено: {key} → <tg-emoji emoji-id='{eid}'>{key}</tg-emoji>\n\n" + text, reply_markup=kb)
+
 
 @router.message(Command("start"))
 async def cmd_start(message: Message, command: Command):
@@ -2451,6 +2586,9 @@ async def cmd_cancel(message: Message):
     user = message.from_user
     if not user:
         return
+    if user.id == owner_id and _emoji_pending.pop(owner_id, None) is not None:
+        await message.answer("Замена эмодзи отменена.")
+        return
     if support_sessions.pop(user.id, None):
         await message.answer("✅ Обращение в поддержку завершено.")
         return
@@ -3228,6 +3366,69 @@ from aiogram.methods import AnswerCallbackQuery, SendMessage, EditMessageText, S
 BUTTON_STYLE = "danger"   # danger — красный, primary — синий, success — зелёный
 _STYLED_METHODS = (SendMessage, EditMessageText, SendPhoto, SendVideo, SendAnimation, SendDocument,
                    EditMessageReplyMarkup, EditMessageCaption)
+
+
+
+def _emoji_html(text):
+    if not _emoji_overrides:
+        return text
+    # Keep HTML attributes, links and code intact; never nest custom emoji.
+    pattern = re.compile(r"<(?:tg-emoji|pre|code|a)\b[^>]*>[\s\S]*?</(?:tg-emoji|pre|code|a)>|<[^>]+>", re.I)
+    keys = sorted(_emoji_overrides, key=len, reverse=True)
+    matcher = re.compile("|".join(re.escape(k) for k in keys))
+    def plain(part):
+        return matcher.sub(lambda m: f"<tg-emoji emoji-id='{_emoji_overrides[m.group()]}'>{m.group()}</tg-emoji>", part)
+    result, start = [], 0
+    for m in pattern.finditer(text):
+        result.append(plain(text[start:m.start()]))
+        tag = m.group()
+        if tag.lower().startswith("<tg-emoji"):
+            alt = re.sub(r"<[^>]+>", "", tag)
+            if alt in _emoji_overrides:
+                tag = f"<tg-emoji emoji-id='{_emoji_overrides[alt]}'>{alt}</tg-emoji>"
+        result.append(tag)
+        start = m.end()
+    result.append(plain(text[start:]))
+    return "".join(result)
+
+
+class CustomEmojiStyler(BaseRequestMiddleware):
+    async def __call__(self, make_request, bot, method):
+        if not _emoji_overrides or getattr(method, "business_connection_id", None):
+            return await make_request(bot, method)
+        updates = {}
+        markup = getattr(method, "reply_markup", None)
+        data = markup.model_dump(exclude_none=True) if isinstance(markup, InlineKeyboardMarkup) else None
+        editor = bool(data and any(str(btn.get("callback_data", "")).startswith("emj:")
+                                  for row in data["inline_keyboard"] for btn in row))
+        if editor:
+            return await make_request(bot, method)
+        if data:
+            for row in data["inline_keyboard"]:
+                for btn in row:
+                    label = btn["text"]
+                    for key in sorted(_emoji_overrides, key=len, reverse=True):
+                        if label.startswith(key) and label[len(key):].strip():
+                            btn["text"] = label[len(key):].lstrip()
+                            btn["icon_custom_emoji_id"] = _emoji_overrides[key]
+                            break
+            updates["reply_markup"] = InlineKeyboardMarkup.model_validate(data)
+        mode = getattr(method, "parse_mode", None)
+        html_mode = str(mode).lower() == "html" or getattr(mode, "name", None) == "parse_mode"
+        if html_mode:
+            for field, entities in (("text", "entities"), ("caption", "caption_entities")):
+                val = getattr(method, field, None)
+                if isinstance(val, str) and val and not getattr(method, entities, None):
+                    updates[field] = _emoji_html(val)
+        if not updates:
+            return await make_request(bot, method)
+        try:
+            return await make_request(bot, method.model_copy(update=updates))
+        except TelegramBadRequest as exc:
+            if "not modified" in str(exc).lower():
+                raise
+            log.warning("Custom emoji fallback: %s", exc)
+            return await make_request(bot, method)
 
 
 class ButtonStyler(BaseRequestMiddleware):
@@ -10329,8 +10530,110 @@ def _visible_len(text) -> int:
     return len(re.sub(r"<[^>]+>", "", text or ""))
 
 
+
+# Native Rich Messages (Bot API 10.1+); legacy banner renderer is fallback.
+try:
+    from aiogram.methods import SendRichMessage
+    from aiogram.types import InputRichMessage, InputRichMessageMedia
+    RICH_TABS_OK = True
+except ImportError:
+    RICH_TABS_OK = False
+
+
+def _rich_tab_html(text, tab):
+    lines = text.splitlines()
+    blocks = []
+    if not lines:
+        return "<h1>" + esc(TAB_TITLES.get(tab, "BobMod")) + "</h1>"
+    # Preserve multiline preformatted/quoted content instead of splitting tags.
+    if re.search(r"<(?:pre|blockquote)\b", text, re.I):
+        return "<h1>" + esc(TAB_TITLES.get(tab, "BobMod")) + "</h1>" + text.replace("\n", "<br>")
+    first = lines.pop(0)
+    blocks.append("<h1>" + first + "</h1>")
+    table = []
+    bullets = []
+    def flush():
+        if table:
+            if len(table) >= 2:
+                blocks.append("<table bordered striped compact><tr><th>Параметр</th><th>Значение</th></tr>" +
+                              "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in table) + "</table>")
+            else:
+                blocks.append(f"<p>{table[0][0]}: {table[0][1]}</p>")
+            table.clear()
+        if bullets:
+            blocks.append("<ul>" + "".join("<li>" + line + "</li>" for line in bullets) + "</ul>")
+            bullets.clear()
+    for line in lines:
+        line = line.strip()
+        if not line:
+            flush()
+            continue
+        if re.fullmatch(r"[─━—-]{3,}", line):
+            flush()
+            continue
+        if line.startswith("• "):
+            if table:
+                flush()
+            bullets.append(line[2:])
+            continue
+        # Structured status/price rows with a complete inline label and value.
+        match = re.fullmatch(r"(.{1,100}?):\s+(.+)", line)
+        if match and not re.search(r"</?(?:b|i|code|tg-emoji)\b", match.group(1).split(":")[0]) and "<" not in match.group(1):
+            if bullets:
+                flush()
+            table.append(match.groups())
+            continue
+        flush()
+        if line.endswith(":") and len(line) < 100:
+            blocks.append("<h3>" + line[:-1] + "</h3>")
+        else:
+            blocks.append("<p>" + line + "</p>")
+    flush()
+    if tab == "main" and len(blocks) == 1:
+        blocks.append("<p>Твой личный помощник в Telegram. Выбери раздел ниже.</p>")
+    return "".join(blocks)
+
+
 class TabBanner(BaseRequestMiddleware):
     """Подставляет баннер вкладки: подпись к фото, а если текст длинный — фото отдельным сообщением выше."""
+
+
+    async def _rich(self, make_request, bot, method, tab):
+        text = method.text
+        html = _rich_tab_html(text, tab)
+        banner = tab_banners.get(tab)
+        media = None
+        if banner:
+            html = '<img src="tg://photo?id=banner"/>' + html
+            media = [InputRichMessageMedia(id="banner", media=InputMediaPhoto(media=banner))]
+        content = InputRichMessage(html=html, media=media)
+        # ButtonStyler may have produced a raw dict, supported by request serialization.
+        markup = method.reply_markup
+        if isinstance(method, EditMessageText):
+            key = (method.chat_id, method.message_id)
+            state = banner_state.get(key)
+            if not state or state["kind"] == "rich":
+                try:
+                    result = await make_request(bot, EditMessageText(
+                        chat_id=method.chat_id, message_id=method.message_id,
+                        rich_message=content, parse_mode=None, reply_markup=markup))
+                    banner_state[key] = {"tab": tab, "kind": "rich", "orphan": None}
+                    return result
+                except TelegramBadRequest as exc:
+                    if "not modified" in str(exc).lower():
+                        return True
+            msg = await make_request(bot, SendRichMessage(chat_id=method.chat_id,
+                                     rich_message=content, reply_markup=markup))
+            banner_state[(method.chat_id, msg.message_id)] = {"tab": tab, "kind": "rich", "orphan": None}
+            old = banner_state.pop(key, None)
+            await self._delete(make_request, bot, method.chat_id, method.message_id, old["orphan"] if old else None)
+            return msg
+        msg = await make_request(bot, SendRichMessage(chat_id=method.chat_id,
+                                 rich_message=content, reply_markup=markup,
+                                 message_thread_id=getattr(method, "message_thread_id", None),
+                                 disable_notification=getattr(method, "disable_notification", None)))
+        banner_state[(method.chat_id, msg.message_id)] = {"tab": tab, "kind": "rich", "orphan": None}
+        return msg
 
     async def _delete(self, make_request, bot, chat_id, *mids):
         for mid in mids:
@@ -10368,6 +10671,19 @@ class TabBanner(BaseRequestMiddleware):
             return await make_request(bot, method)
         ctx = _tab_ctx.get()
         tab = ctx["tab"] if ctx else None
+        if RICH_TABS_OK and isinstance(method, (SendMessage, EditMessageText)) and isinstance(method.text, str):
+            rich_tab = tab
+            if isinstance(method, EditMessageText) and rich_tab is None:
+                rich_tab = (banner_state.get((method.chat_id, method.message_id)) or {}).get("tab")
+            if rich_tab in TAB_TITLES and isinstance(method.reply_markup, (InlineKeyboardMarkup, dict)) and (
+                    isinstance(method, EditMessageText) or (ctx and not ctx["sent"])):
+                try:
+                    result = await self._rich(make_request, bot, method, rich_tab)
+                    if ctx:
+                        ctx["sent"] = True
+                    return result
+                except TelegramBadRequest as exc:
+                    log.warning("Rich tab fallback: %s", exc)
         try:
             if (isinstance(method, SendMessage) and tab and tab_banners.get(tab) and not ctx["sent"]
                     and isinstance(method.reply_markup, (InlineKeyboardMarkup, dict))):
@@ -10415,7 +10731,7 @@ class TabBanner(BaseRequestMiddleware):
                 return await make_request(bot, method)
             return await replace()
         # без баннера
-        if cur in ("photo", "pair"):
+        if cur in ("photo", "pair", "rich"):
             return await replace()
         try:
             return await make_request(bot, method)
@@ -10429,7 +10745,7 @@ async def tab_ctx_middleware(handler, event, data):
     tab = None
     if isinstance(event, CallbackQuery):
         callback_data = event.data or ""
-        tab = "" if callback_data.startswith(("adm:", "tab:")) else TAB_BY_CALLBACK.get(callback_data)
+        tab = "" if callback_data.startswith(("adm:", "tab:", "emj:")) else TAB_BY_CALLBACK.get(callback_data)
     elif isinstance(event, Message) and event.chat.type == "private" and (event.text or "").startswith("/start"):
         tab = "main"
     token = _tab_ctx.set({"tab": tab, "sent": False} if tab is not None else None)
@@ -10580,12 +10896,14 @@ async def main():
 
     await init_db()
     await load_tab_banners()
+    await load_emoji_overrides()
 
     bot_ref = Bot(api_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     bot_ref.session.middleware(AnswerSafe())
     dp.include_router(router)
     setup_winter(bot_ref)
+    bot_ref.session.middleware(CustomEmojiStyler())
     bot_ref.session.middleware(ButtonStyler())
     setup_tabs(bot_ref)
 
