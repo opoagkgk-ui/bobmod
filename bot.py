@@ -1954,7 +1954,7 @@ async def personal_emoji_input(message: Message, bot: Bot):
         return
     value = message.text.strip()
     if state["step"] == "source":
-        if any(str(e.type) == "custom_emoji" for e in message.entities or []) or not personal_is_emoji(value):
+        if any(getattr(e.type, "value", e.type) == "custom_emoji" for e in message.entities or []) or not personal_is_emoji(value):
             await message.answer("Отправь ровно один обычный эмодзи, без текста.", reply_markup=personal_emoji_back())
             return
         source = personal_emoji_key(value)
@@ -1980,7 +1980,7 @@ async def personal_emoji_input(message: Message, bot: Bot):
             return
         if _personal_emoji_flow.get(uid) is not state:
             return
-        if str(pack.sticker_type) != "custom_emoji" or not pack.stickers:
+        if getattr(pack.sticker_type, "value", pack.sticker_type) != "custom_emoji" or not pack.stickers:
             await message.answer("Это не набор кастомных эмодзи.", reply_markup=personal_emoji_back())
             return
         personal_emoji_step(uid, "number", source=state["source"], pack=pack)
@@ -2035,7 +2035,7 @@ def personal_replace_entities(text, entities, rules):
     # code, existing custom emoji, mentions, or partially overlapping entities.
     formatting = {"bold", "italic", "underline", "strikethrough", "spoiler",
                   "blockquote", "expandable_blockquote"}
-    spans = [(e.offset, e.offset + e.length, str(e.type)) for e in existing]
+    spans = [(e.offset, e.offset + e.length, getattr(e.type, "value", e.type)) for e in existing]
     custom_count = sum(kind == "custom_emoji" for _, _, kind in spans)
     if custom_count >= 100:
         return None
@@ -2117,6 +2117,7 @@ async def cmd_start(message: Message, command: Command):
     user = message.from_user
     if not user:
         return
+    _personal_emoji_flow.pop(user.id, None)
 
     # Реф-ссылку запоминаем ДО проверки подписки — засчитается после подписки на канал
     if command.args:
@@ -2384,6 +2385,7 @@ async def cmd_help(message: Message):
 async def cmd_settings(message: Message):
     if not await require_sub(message):
         return
+    _personal_emoji_flow.pop(message.from_user.id, None)
     await render_settings(message, message.from_user.id)
 
 
@@ -2903,6 +2905,7 @@ async def cb_help(call: CallbackQuery):
 async def cb_settings(call: CallbackQuery):
     if not await require_sub(call):
         return
+    _personal_emoji_flow.pop(call.from_user.id, None)
     await render_settings(call.message, call.from_user.id, edit=True)
     await call.answer()
 
@@ -3778,8 +3781,10 @@ class CustomEmojiStyler(BaseRequestMiddleware):
         updates = {}
         markup = getattr(method, "reply_markup", None)
         data = markup.model_dump(exclude_none=True) if isinstance(markup, InlineKeyboardMarkup) else None
-        editor = bool(data and any(str(btn.get("callback_data", "")).startswith("emj:")
-                                  for row in data["inline_keyboard"] for btn in row))
+        callbacks = [str(btn.get("callback_data", "")) for row in data["inline_keyboard"] for btn in row] if data else []
+        editor = (any(cb.startswith("emj:") for cb in callbacks)
+                  or (any(cb.startswith("pemoji:") for cb in callbacks)
+                      and all(cb.startswith("pemoji:") or cb == "menu:settings" for cb in callbacks)))
         if editor:
             return await make_request(bot, method)
         if data:
