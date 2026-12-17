@@ -7994,7 +7994,8 @@ async def business_commands(message: Message, bot: Bot):
             else:
                 full_note = (arg + " " + arg2).strip() if arg2 else arg
                 await set_note(chat_id, full_note)
-                await edit(f"<tg-emoji emoji-id='5447635509205559163'>📝</tg-emoji> Заметка сохранена: {esc(full_note)}")        elif cmd.startswith(".mute"):
+                await edit(f"<tg-emoji emoji-id='5447635509205559163'>📝</tg-emoji> Заметка сохранена: {esc(full_note)}")
+        elif cmd.startswith(".mute"):
             tokens = (arg + " " + arg2).split()
             seconds = 60
             target = None
@@ -10043,7 +10044,8 @@ async def winter_outer_middleware(handler, event, data):
         )
         if is_command:
             _count_activity(user.id)
-        spot = _spot_from_event(event)        if spot and winter_decor_active(user.id):
+        spot = _spot_from_event(event)
+        if spot and winter_decor_active(user.id):
             _winter_ctx.set({"uid": user.id, "spot": spot, "used": False})
     return await handler(event, data)
 
