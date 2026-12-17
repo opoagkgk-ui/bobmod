@@ -1648,6 +1648,7 @@ def emoji_panel(page=0):
 async def cmd_setemoji(message: Message):
     if not message.from_user or message.from_user.id != owner_id:
         return
+    _personal_emoji_flow.pop(owner_id, None)
     _emoji_pending.pop(owner_id, None)
     text, kb = emoji_panel()
     await message.answer(text, reply_markup=kb)
@@ -1736,6 +1737,379 @@ async def emoji_input(message: Message):
     _emoji_pending.pop(owner_id, None)
     text, kb = emoji_panel(i // _EMOJI_PAGE_SIZE)
     await message.answer(f"Сохранено: {key} → <tg-emoji emoji-id='{eid}'>{key}</tg-emoji>\n\n" + text, reply_markup=kb)
+
+
+
+# ============================================================
+# Personal outgoing custom emoji replacement (separate from /setemoji).
+# ============================================================
+import hashlib
+import regex as emoji_regex
+from aiogram.types import MessageEntity
+
+_personal_emoji_rules: dict[int, dict] = {}
+_personal_emoji_disabled: set[int] = set()
+_personal_emoji_flow: dict[int, dict] = {}
+_PERSONAL_EMOJI_LIMIT = 50
+_PERSONAL_EMOJI_PAGE = 8
+_PERSONAL_EMOJI_TTL = 600
+_GRAPHEME = emoji_regex.compile(r"\X")
+_EMOJI_COMPONENT = emoji_regex.compile(r"\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3")
+_PACK_LINK = re.compile(r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/addemoji/([A-Za-z0-9_]{1,64})/?(?:\?[^\s]*)?", re.I)
+
+
+def personal_emoji_key(text):
+    return text.replace("\ufe0e", "").replace("\ufe0f", "")
+
+
+def personal_is_emoji(text):
+    return bool(text and len(text) <= 64 and _GRAPHEME.fullmatch(text)
+                and _EMOJI_COMPONENT.search(text))
+
+
+def personal_utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def personal_rule_token(source):
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
+
+
+async def load_personal_emoji():
+    try:
+        await db_execute_strict(
+            "CREATE TABLE IF NOT EXISTS personal_emoji_rules ("
+            "user_id INTEGER NOT NULL, source TEXT NOT NULL, emoji_id TEXT NOT NULL, "
+            "alt TEXT NOT NULL, pack TEXT NOT NULL, position INTEGER NOT NULL, "
+            "PRIMARY KEY(user_id, source))"
+        )
+        await db_execute_strict(
+            "CREATE TABLE IF NOT EXISTS personal_emoji_preferences ("
+            "user_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)"
+        )
+        rows = await _db_fetchall_strict(
+            "SELECT user_id, source, emoji_id, alt, pack, position FROM personal_emoji_rules"
+        )
+        disabled = await _db_fetchall_strict(
+            "SELECT user_id FROM personal_emoji_preferences WHERE enabled=0"
+        )
+        _personal_emoji_rules.clear()
+        _personal_emoji_disabled.clear()
+        for uid, source, eid, alt, pack, pos in rows:
+            if personal_is_emoji(source) and personal_is_emoji(alt) and str(eid).isdigit():
+                _personal_emoji_rules.setdefault(int(uid), {})[source] = (
+                    str(eid), alt, pack, int(pos)
+                )
+        _personal_emoji_disabled.update(int(row[0]) for row in disabled)
+    except Exception:
+        log.exception("Personal emoji settings load failed")
+
+
+def personal_emoji_state(uid):
+    state = _personal_emoji_flow.get(uid)
+    if state and state["expires"] > time.monotonic():
+        return state
+    _personal_emoji_flow.pop(uid, None)
+    return None
+
+
+def personal_emoji_step(uid, step, **data):
+    state = {"step": step, "expires": time.monotonic() + _PERSONAL_EMOJI_TTL, **data}
+    _personal_emoji_flow[uid] = state
+    return state
+
+
+def personal_emoji_back():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ К автозамене", callback_data="pemoji:page:0")]
+    ])
+
+
+def personal_emoji_panel(uid, page=0):
+    rules = _personal_emoji_rules.get(uid, {})
+    items = sorted(rules.items())
+    pages = max(1, (len(items) + _PERSONAL_EMOJI_PAGE - 1) // _PERSONAL_EMOJI_PAGE)
+    page = max(0, min(page, pages - 1))
+    enabled = uid not in _personal_emoji_disabled
+    text = [
+        "😊 <b>Автозамена эмодзи</b>",
+        f"Статус: <b>{'✅ Включена' if enabled else '❌ Выключена'}</b>",
+        f"Правила: <b>{len(items)}/{_PERSONAL_EMOJI_LIMIT}</b>",
+        "",
+        "Замени обычные смайлики на премиум-эмодзи из любого emoji-набора.",
+        "BobMod будет редактировать твои новые исходящие текстовые сообщения в подключённых личных чатах.",
+        "",
+    ]
+    rows = []
+    for source, (eid, alt, pack, pos) in items[page * _PERSONAL_EMOJI_PAGE:(page + 1) * _PERSONAL_EMOJI_PAGE]:
+        text.append(f"{esc(source)} → <tg-emoji emoji-id='{eid}'>{esc(alt)}</tg-emoji> · <b>№{pos}</b> <i>{esc(pack)}</i>")
+        rows.append([InlineKeyboardButton(text=f"🗑 Удалить {source}", callback_data="pemoji:delete:" + personal_rule_token(source))])
+    if not items:
+        text.append("<i>Пока нет замен. Добавь первую!</i>")
+    if pages > 1:
+        nav = []
+        if page:
+            nav.append(InlineKeyboardButton(text="‹", callback_data=f"pemoji:page:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="pemoji:noop"))
+        if page + 1 < pages:
+            nav.append(InlineKeyboardButton(text="›", callback_data=f"pemoji:page:{page + 1}"))
+        rows.append(nav)
+    rows += [
+        [InlineKeyboardButton(text="➕ Добавить / изменить замену", callback_data="pemoji:add")],
+        [InlineKeyboardButton(text="❌ Выключить" if enabled else "✅ Включить", callback_data="pemoji:toggle")],
+        [InlineKeyboardButton(text="⬅️ Настройки", callback_data="menu:settings")],
+    ]
+    return "\n".join(text), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def personal_emoji_screen(target, text, kb, edit=False):
+    # Some bots cannot render custom emoji in their own service messages.
+    # A plain preview keeps the editor usable in that case.
+    plain = re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", text, flags=re.S)
+    if edit:
+        try:
+            return await target.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+            try:
+                return await target.edit_text(plain, reply_markup=kb)
+            except TelegramBadRequest as exc2:
+                if "not modified" in str(exc2).lower():
+                    return
+    try:
+        return await target.answer(text, reply_markup=kb)
+    except TelegramBadRequest:
+        return await target.answer(plain, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("pemoji:"))
+async def cb_personal_emoji(call: CallbackQuery):
+    if not isinstance(call.message, Message) or call.message.chat.type != "private":
+        await call.answer()
+        return
+    if not await require_sub(call):
+        return
+    uid = call.from_user.id
+    parts = (call.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "noop":
+        await call.answer()
+        return
+    _personal_emoji_flow.pop(uid, None)
+    if action == "add":
+        if uid == owner_id:
+            _emoji_pending.pop(uid, None)
+        personal_emoji_step(uid, "source")
+        await call.answer()
+        await personal_emoji_screen(call.message,
+            "<b>Шаг 1/3 · Обычный эмодзи</b>\n\nОтправь один обычный смайлик, например ❤️.\n"
+            "Если такой смайлик уже настроен, новая замена обновит старую.",
+            personal_emoji_back(), edit=True)
+        return
+    page = 0
+    try:
+        if action == "page":
+            page = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() else 0
+        elif action == "toggle":
+            enabled = uid in _personal_emoji_disabled
+            await db_execute_strict(
+                "INSERT INTO personal_emoji_preferences(user_id, enabled) VALUES(?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled",
+                (uid, int(enabled))
+            )
+            if enabled:
+                _personal_emoji_disabled.discard(uid)
+            else:
+                _personal_emoji_disabled.add(uid)
+        elif action == "delete" and len(parts) == 3:
+            rules = _personal_emoji_rules.get(uid, {})
+            source = next((key for key in rules if personal_rule_token(key) == parts[2]), None)
+            if source is not None:
+                await db_execute_strict(
+                    "DELETE FROM personal_emoji_rules WHERE user_id=? AND source=?", (uid, source)
+                )
+                rules.pop(source, None)
+        else:
+            await call.answer()
+            return
+    except Exception:
+        log.exception("Personal emoji settings update failed")
+        await call.answer("Ошибка базы данных. Попробуй позже.", show_alert=True)
+        return
+    text, kb = personal_emoji_panel(uid, page)
+    await call.answer()
+    await personal_emoji_screen(call.message, text, kb, edit=True)
+
+
+@router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"),
+                F.func(lambda m: m.from_user and bool(personal_emoji_state(m.from_user.id))))
+async def personal_emoji_input(message: Message, bot: Bot):
+    uid = message.from_user.id
+    state = personal_emoji_state(uid)
+    if not state:
+        return
+    if not await require_sub(message):
+        _personal_emoji_flow.pop(uid, None)
+        return
+    value = message.text.strip()
+    if state["step"] == "source":
+        if any(str(e.type) == "custom_emoji" for e in message.entities or []) or not personal_is_emoji(value):
+            await message.answer("Отправь ровно один обычный эмодзи, без текста.", reply_markup=personal_emoji_back())
+            return
+        source = personal_emoji_key(value)
+        rules = _personal_emoji_rules.get(uid, {})
+        if source not in rules and len(rules) >= _PERSONAL_EMOJI_LIMIT:
+            await message.answer("Достигнут лимит замен. Удали одну из старых.", reply_markup=personal_emoji_back())
+            return
+        personal_emoji_step(uid, "pack", source=source)
+        await message.answer(
+            f"<b>Шаг 2/3 · Набор эмодзи</b>\n\nЗамена для: {esc(source)}\n"
+            "Пришли ссылку на набор премиум-эмодзи формата:\n<code>https://t.me/addemoji/НазваниеНабора</code>",
+            reply_markup=personal_emoji_back())
+        return
+    if state["step"] == "pack":
+        match = _PACK_LINK.fullmatch(value)
+        if not match:
+            await message.answer("Нужна ссылка t.me/addemoji/… (не набор обычных стикеров).", reply_markup=personal_emoji_back())
+            return
+        try:
+            pack = await bot.get_sticker_set(name=match.group(1))
+        except Exception:
+            await message.answer("Не удалось открыть набор. Проверь ссылку и попробуй снова.", reply_markup=personal_emoji_back())
+            return
+        if _personal_emoji_flow.get(uid) is not state:
+            return
+        if str(pack.sticker_type) != "custom_emoji" or not pack.stickers:
+            await message.answer("Это не набор кастомных эмодзи.", reply_markup=personal_emoji_back())
+            return
+        personal_emoji_step(uid, "number", source=state["source"], pack=pack)
+        await message.answer(
+            f"<b>Шаг 3/3 · Номер эмодзи</b>\n\nНабор: <b>{esc(pack.title)}</b>\n"
+            f"В наборе <b>{len(pack.stickers)}</b> эмодзи.\n"
+            f"Отправь номер от 1 до {len(pack.stickers)}. Считай слева направо, сверху вниз.",
+            reply_markup=personal_emoji_back())
+        return
+    if state["step"] != "number":
+        _personal_emoji_flow.pop(uid, None)
+        return
+    pack = state["pack"]
+    if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= len(pack.stickers):
+        await message.answer(f"Введи число от 1 до {len(pack.stickers)}.", reply_markup=personal_emoji_back())
+        return
+    pos = int(value)
+    sticker = pack.stickers[pos - 1]
+    eid = str(sticker.custom_emoji_id or "")
+    alt = sticker.emoji or ""
+    if not eid.isdigit() or not personal_is_emoji(alt):
+        await message.answer("У выбранного эмодзи нет подходящего ID или запасного символа. Выбери другой номер.",
+                             reply_markup=personal_emoji_back())
+        return
+    source = state["source"]
+    try:
+        await db_execute_strict(
+            "INSERT INTO personal_emoji_rules(user_id, source, emoji_id, alt, pack, position) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(user_id,source) DO UPDATE SET emoji_id=excluded.emoji_id, alt=excluded.alt, "
+            "pack=excluded.pack, position=excluded.position",
+            (uid, source, eid, alt, pack.name, pos)
+        )
+    except Exception:
+        log.exception("Personal emoji rule save failed")
+        await message.answer("Ошибка базы данных. Попробуй снова.", reply_markup=personal_emoji_back())
+        return
+    _personal_emoji_rules.setdefault(uid, {})[source] = (eid, alt, pack.name, pos)
+    if _personal_emoji_flow.get(uid) is state:
+        _personal_emoji_flow.pop(uid, None)
+    text, kb = personal_emoji_panel(uid)
+    await personal_emoji_screen(message,
+        f"✅ <b>Замена сохранена:</b> {esc(source)} → <tg-emoji emoji-id='{eid}'>{esc(alt)}</tg-emoji>\n\n" + text,
+        kb)
+
+
+def personal_replace_entities(text, entities, rules):
+    """Return edited text + UTF-16 entities; None if no safe replacement."""
+    if not text or not rules:
+        return None
+    existing = list(entities or [])
+    # Only ordinary formatting can surround a new emoji. Never change URLs,
+    # code, existing custom emoji, mentions, or partially overlapping entities.
+    formatting = {"bold", "italic", "underline", "strikethrough", "spoiler",
+                  "blockquote", "expandable_blockquote"}
+    spans = [(e.offset, e.offset + e.length, str(e.type)) for e in existing]
+    custom_count = sum(kind == "custom_emoji" for _, _, kind in spans)
+    if custom_count >= 100:
+        return None
+    output = []
+    changes = []
+    added = []
+    offset = 0
+    delta = 0
+    for m in _GRAPHEME.finditer(text):
+        cluster = m.group()
+        start = offset
+        end = start + personal_utf16_len(cluster)
+        offset = end
+        rule = rules.get(personal_emoji_key(cluster))
+        if rule is not None and custom_count + len(added) < 100:
+            unsafe = any(a < end and b > start and
+                         (kind not in formatting or not (a <= start and end <= b))
+                         for a, b, kind in spans)
+            if not unsafe:
+                eid, alt, _, _ = rule
+                length = personal_utf16_len(alt)
+                added.append(MessageEntity(type="custom_emoji", offset=start + delta,
+                                           length=length, custom_emoji_id=eid))
+                diff = length - (end - start)
+                changes.append((end, diff))
+                delta += diff
+                output.append(alt)
+                continue
+        output.append(cluster)
+    if not added:
+        return None
+    new_text = "".join(output)
+    if len(new_text) > 4096:
+        return None
+    def shift(pos):
+        return pos + sum(diff for end, diff in changes if end <= pos)
+    new_entities = [
+        e.model_copy(update={"offset": shift(e.offset),
+                             "length": shift(e.offset + e.length) - shift(e.offset)})
+        for e in existing
+    ] + added
+    new_entities.sort(key=lambda e: (e.offset, -e.length))
+    return new_text, new_entities
+
+
+async def maybe_replace_personal_emoji(message: Message, owner_uid: int, bot: Bot):
+    """Only manually authored outgoing text in an opted-in business account."""
+    if (owner_uid in _personal_emoji_disabled or not _personal_emoji_rules.get(owner_uid)
+            or not message.business_connection_id or message.chat.type != "private"
+            or not message.from_user or message.from_user.id != owner_uid
+            or message.from_user.is_bot or message.sender_business_bot
+            or message.via_bot or message.forward_origin
+            or not message.text or message.text.lstrip().startswith((".", "/"))):
+        return
+    if await is_banned(owner_uid):
+        return
+    replaced = personal_replace_entities(message.text, message.entities, _personal_emoji_rules.get(owner_uid, {}))
+    if replaced is None:
+        return
+    text, entities = replaced
+    try:
+        await bot.edit_message_text(
+            chat_id=message.chat.id, message_id=message.message_id,
+            business_connection_id=message.business_connection_id,
+            text=text, entities=entities, parse_mode=None,
+            link_preview_options=message.link_preview_options,
+            reply_markup=message.reply_markup,
+        )
+    except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter) as exc:
+        # Never resend or delete a message if Telegram disallows the edit.
+        # Avoid logging private message content.
+        log.info("Personal emoji edit rejected (%s)", type(exc).__name__)
+    except Exception as exc:
+        log.warning("Personal emoji edit failed (%s)", type(exc).__name__)
 
 
 @router.message(Command("start"))
@@ -2027,6 +2401,7 @@ async def render_settings(msg_or_call, user_id, edit=False):
     s = await get_settings(user_id)
     save_mode = await get_save_mode(user_id)
     link_on = await get_link_offer(user_id)
+    emoji_on = user_id not in _personal_emoji_disabled and bool(_personal_emoji_rules.get(user_id))
     text = "<tg-emoji emoji-id='5445223416917422632'>⚙️</tg-emoji> <b>Настройки BobMod</b>\n─────────────\nВыберите раздел для настройки:"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"💬 Первый ответ: {'✅' if s['answer_first_enabled'] else '❌'}",
@@ -2046,6 +2421,7 @@ async def render_settings(msg_or_call, user_id, edit=False):
         [InlineKeyboardButton(text=f"🌍 Часовой пояс: {s['timezone']}", callback_data="tz:open")],
         [InlineKeyboardButton(text=f"🕐 Время в имени: {'✅' if s['time_in_nick_enabled'] else '❌'}",
                               callback_data="toggle:time_in_nick_enabled")],
+        [InlineKeyboardButton(text=f"😊 Автозамена эмодзи: {'✅' if emoji_on else '❌'}", callback_data="pemoji:page:0")],
         back_button(),
     ])
     if edit:
@@ -2585,6 +2961,9 @@ async def cb_prompt(call: CallbackQuery):
 async def cmd_cancel(message: Message):
     user = message.from_user
     if not user:
+        return
+    if _personal_emoji_flow.pop(user.id, None) is not None:
+        await message.answer("Настройка автозамены отменена.")
         return
     if user.id == owner_id and _emoji_pending.pop(owner_id, None) is not None:
         await message.answer("Замена эмодзи отменена.")
@@ -8668,6 +9047,10 @@ async def business_message_handler(message: Message, bot: Bot):
                 return
         except Exception:
             log.exception("plugin command dispatch failed")
+        try:
+            await maybe_replace_personal_emoji(message, owner_uid, bot)
+        except Exception as exc:
+            log.warning("Personal emoji hook failed (%s)", type(exc).__name__)
 
     try:
         await strike_on_message(message, owner_uid)
@@ -10745,7 +11128,7 @@ async def tab_ctx_middleware(handler, event, data):
     tab = None
     if isinstance(event, CallbackQuery):
         callback_data = event.data or ""
-        tab = "" if callback_data.startswith(("adm:", "tab:", "emj:")) else TAB_BY_CALLBACK.get(callback_data)
+        tab = "" if callback_data.startswith(("adm:", "tab:", "emj:", "pemoji:")) else TAB_BY_CALLBACK.get(callback_data)
     elif isinstance(event, Message) and event.chat.type == "private" and (event.text or "").startswith("/start"):
         tab = "main"
     token = _tab_ctx.set({"tab": tab, "sent": False} if tab is not None else None)
@@ -10897,6 +11280,7 @@ async def main():
     await init_db()
     await load_tab_banners()
     await load_emoji_overrides()
+    await load_personal_emoji()
 
     bot_ref = Bot(api_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
